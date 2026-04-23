@@ -13,6 +13,13 @@ spec:
         app: inventory-consumer
         slot: blue
     spec:
+      initContainers:
+        - name: init-inventory-data
+          image: nirshah77/inventory-consumer:latest
+          command: ['sh', '-c', 'cp -r /app/inventory_service/* /data/']
+          volumeMounts:
+            - name: inventory-db-storage
+              mountPath: /data
       containers:
         - name: inventory-consumer
           image: nirshah77/inventory-consumer:latest

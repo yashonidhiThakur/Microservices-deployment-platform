@@ -8,4 +8,5 @@ data:
   CART_URL: "http://cart-service:8004"
   PAYMENT_URL: "http://payment-service:8005"
   RABBITMQ_URL: "amqp://guest:guest@rabbitmq-service:5672/"
+  RABBITMQ_HOST: "rabbitmq-service"
   REDIS_URL: "redis://redis-service:6379"
