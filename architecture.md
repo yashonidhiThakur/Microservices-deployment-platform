@@ -1,75 +1,107 @@
-# Phase 1 Microservices Architecture & File Tracking
+# Microservices Architecture & File Tracking
 
-This document explains the purpose of each file and folder in the Phase 1 microservices project. 
-It follows the architectural guidelines from the `phase 1 overview.txt` document.
+This document explains the purpose of each file and folder in the microservices project, reflecting the transitions from Phase 1 to Phase 3.
 
 ## Directory Structure
 
 ```
 /
-├── .env                         # Environment variables for service URLs and configs (no hardcoding!)
-├── requirements.txt             # Python dependencies (fastapi, uvicorn, pika, httpx, python-dotenv)
+├── .env                         # Environment variables for service URLs and configs
+├── requirements.txt             # Python dependencies
 ├── architecture.md              # This document, tracking file responsibilities
+├── docker-compose.yml           # Orchestrates all microservices, RabbitMQ, and Redis
+├── init_db.py                   # Script to initialize the Auth service SQLite database
 │
 ├── api_gateway/                 # The single entry point for the frontend UI and routing
-│   ├── main.py                  # FastAPI app running on port 8000. Routes /api/orders and /api/inventory
+│   ├── Dockerfile               # Builds the API Gateway container
+│   ├── main.py                  # FastAPI app running on port 8000. Routes to all services and checks tokens.
 │   └── static/
 │       └── index.html           # The frontend UI (served by the gateway)
 │
-├── order_service/               # Handles incoming orders
-│   └── main.py                  # FastAPI app running on port 8001. Publishes 'order.paid' to RabbitMQ
+├── auth_service/                # Manages user accounts and authentication
+│   ├── Dockerfile               # Builds the Auth Service container
+│   └── main.py                  # FastAPI app running on port 8003. Uses SQLite (db/app.db).
 │
-└── inventory_service/           # Manages stock counts
-    ├── main.py                  # FastAPI app running on port 8002. Serves current inventory state.
-    ├── consumer.py              # Long-running RabbitMQ consumer. Decrements stock when 'order.paid' is received.
-    └── inventory.json           # A simple file-based database to share state between the consumer and the web server
+├── cart_service/                # Manages user shopping carts
+│   ├── Dockerfile               # Builds the Cart Service container
+│   └── main.py                  # FastAPI app running on port 8004. Uses Redis to store cart state.
+│
+├── payment_service/             # Handles checkout and payment processing
+│   ├── Dockerfile               # Builds the Payment Service container
+│   └── main.py                  # FastAPI app running on port 8005. Performs atomic operations on Auth and Inventory DBs.
+│
+├── inventory_service/           # Manages stock counts
+│   ├── Dockerfile               # Builds the Inventory Service container (reused for HTTP server and Consumer)
+│   ├── main.py                  # FastAPI app running on port 8002. Serves current inventory state.
+│   ├── db.py                    # SQLite database initialization and connection for inventory.db.
+│   └── consumer.py              # Long-running RabbitMQ consumer. Listens for 'order.paid' and emits 'inventory.depleted'.
+│
+├── order_service/               # Legacy order service (Phase 1)
+│   ├── Dockerfile
+│   └── main.py                  # Phased out/legacy FastAPI app running on port 8001.
+│
+└── db/                          # Shared directory for SQLite databases
+    └── app.db                   # Stores users, balances, and sessions (initialized by init_db.py)
 ```
 
-## How It Works
+## How It Works (Phase 3 Architecture)
 
 1. **API Gateway (`api_gateway/main.py`)**: 
    - Acts as the single entry point.
-   - Exposes `GET /` to serve the `index.html`.
-   - Exposes `POST /api/orders` which forwards requests to the `order-service` using the `ORDER_SERVICE_URL` env variable.
-   - Exposes `GET /api/inventory` which fetches current stock from the `inventory-service` using the `INVENTORY_SERVICE_URL` env variable.
+   - Exposes `GET /` to serve the `index.html` frontend UI.
+   - Exposes `/auth`, `/cart`, `/payment`, and `/inventory` routes which forward requests to their respective backend services.
+   - Implements a middleware that intercepts requests to `/cart` and `/payment`, validating the `token` header with the `auth_service` and attaching the `user_id` to the request before forwarding.
 
-2. **Order Service (`order_service/main.py`)**:
-   - Accepts incoming order requests.
-   - Doesn't touch inventory. It purely publishes an `order.paid` event to the RabbitMQ `orders` exchange and responds to the gateway.
+2. **Auth Service (`auth_service/main.py`)**:
+   - Manages user accounts, authentication tokens, and wallet balances using a shared SQLite database (`db/app.db`).
+   - Validates tokens for the API Gateway middleware.
 
-3. **Inventory Service (`inventory_service/consumer.py` & `main.py`)**:
-   - `consumer.py`: Listens to the RabbitMQ `orders` exchange. When a message arrives, it updates `inventory.json` by decrementing the appropriate stock count.
-   - `main.py`: A small web server that exposes the current state of `inventory.json` via HTTP. *Note: The project overview mentioned inventory might not be a web server at all, but we provided this simple server so the API Gateway has a reliable way to fetch the updated stock numbers for the UI.*
+3. **Cart Service (`cart_service/main.py`)**:
+   - Manages user shopping carts using a **Redis** cache.
+   - Provides endpoints to add, remove, and clear items.
+   - When viewing the cart, it queries the `inventory_service` to enrich the response with current item prices and stock availability.
+
+4. **Payment Service (`payment_service/main.py`)**:
+   - Handles the complex checkout transaction.
+   - When a user checks out, it performs **atomic database operations**:
+     - Reserves stock in the `inventory.db` (which is shared via a volume).
+     - Deducts the total cost from the user's wallet in the `app.db` (shared via a volume).
+   - If both succeed, it commits the transactions (deducting final stock), clears the user's cart via the `cart_service`, and publishes an `order.paid` event to RabbitMQ for each item.
+   - If any step fails (e.g., insufficient stock or funds), it rolls back the transactions.
+
+5. **Inventory Service (`inventory_service/main.py` & `consumer.py`)**:
+   - Now backed by a SQLite database (`inventory.db`) to track stock, prices, and reservations.
+   - `main.py`: Exposes HTTP endpoints to fetch available stock (accounting for reservations).
+   - `consumer.py`: A RabbitMQ consumer that listens to `order.paid` events. It checks if the purchased item's stock is depleted and, if so, publishes an `inventory.depleted` event.
+
+## Container Orchestration (Docker Compose)
+
+The entire application runs via `docker-compose.yml`, which provisions:
+- **RabbitMQ**: Message broker for asynchronous event-driven communication.
+- **Redis**: In-memory cache for shopping carts.
+- **Core Microservices**: API Gateway, Auth, Cart, Payment, Inventory, and Order (legacy).
+- **Inventory Consumer**: A standalone worker container running `consumer.py`.
+
+### Volumes
+To allow services to access required data, Docker volumes are used:
+- The `./db` directory is mounted into `auth-service` and `payment-service` so both can interact with `app.db`.
+- The `./inventory_service` directory is mounted into `inventory-service`, `inventory-consumer`, and `payment-service` so they can all interact with `inventory.db`.
 
 ## Running Everything Locally
 
-You will need four separate terminal windows to run everything:
+To run the application with the new containerized microservices:
 
-1. **Terminal 1 (API Gateway)**:
+1. First, initialize the database (only needed once):
    ```bash
-   uvicorn api_gateway.main:app --port 8000
-   ```
-2. **Terminal 2 (Order Service)**:
-   ```bash
-   uvicorn order_service.main:app --port 8001
-   ```
-3. **Terminal 3 (Inventory HTTP Server)**:
-   ```bash
-   uvicorn inventory_service.main:app --port 8002
-   ```
-4. **Terminal 4 (Inventory RabbitMQ Consumer)**:
-   ```bash
-   python inventory_service/consumer.py
+   python init_db.py
    ```
 
-*Ensure RabbitMQ is running on your machine (default port 5672) before starting the consumer or order service!*
+2. Spin up the entire infrastructure using Docker Compose:
+   ```bash
+   docker-compose up --build
+   ```
 
-## Version 2 (Dockerized Phase 2)
-Changes made from Phase 1 to move to Phase 2, strictly following the "zero application code changes" rule:
-- **`docker-compose.yml`**: Created in the root directory to orchestrate all services including a containerized `rabbitmq`.
-- **`api_gateway/Dockerfile`**: Added to build the API Gateway container.
-- **`order_service/Dockerfile`**: Added to build the Order Service container.
-- **`inventory_service/Dockerfile`**: Added to build the Inventory Service (this single image is reused to spin up two separate containers: one for the HTTP server and one for the RabbitMQ consumer).
-- **Environment Variable Swap**: Swapped `localhost` for Docker service names (`order-service`, `inventory-service`, `rabbitmq`) inside `docker-compose.yml`. Because we used `os.getenv()` everywhere in Phase 1, the app code didn't need to be touched.
-- **Volume Sharing (`inventory_data`)**: Since the Inventory HTTP server and the Inventory Consumer run in different containers now, they need a way to share the `inventory.json` file. A Docker named volume `inventory_data` is mounted to `/app/inventory_service` in both containers, allowing them to share the file seamlessly.
-- **Healthchecks**: Added a RabbitMQ healthcheck in `docker-compose.yml` to prevent consumer containers from crashing before RabbitMQ finishes booting up.
+3. Access the web interface at:
+   [http://localhost:8000](http://localhost:8000)
+
+*The frontend UI requires login. You can use the seeded users defined in `init_db.py` (e.g., username: `nir`, password: `password123`).*
