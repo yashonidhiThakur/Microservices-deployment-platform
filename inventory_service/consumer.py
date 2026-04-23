@@ -2,24 +2,16 @@ import os
 import json
 import pika
 from dotenv import load_dotenv
+from . import db
 
 load_dotenv()
 
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "localhost")
 
-# File-based mock database for inventory 
-# Shared between consumer and main.py
-DB_FILE = os.path.join(os.path.dirname(__file__), "inventory.json")
-
-def load_db():
-    if not os.path.exists(DB_FILE):
-        return {"laptop": 100, "mouse": 50, "keyboard": 30}
-    with open(DB_FILE, "r") as f:
-        return json.load(f)
-
-def save_db(data):
-    with open(DB_FILE, "w") as f:
-        json.dump(data, f)
+def publish_depleted(channel, item):
+    event = json.dumps({"item": item})
+    channel.basic_publish(exchange='inventory_events', routing_key='', body=event)
+    print(f" [x] Published inventory.depleted for {item}")
 
 def callback(ch, method, properties, body):
     order = json.loads(body)
@@ -28,25 +20,30 @@ def callback(ch, method, properties, body):
     item = order.get("item")
     quantity = order.get("quantity", 0)
     
-    db = load_db()
-    if item in db:
-        db[item] -= quantity
-        print(f" [✓] Decremented {item} by {quantity}. New stock: {db[item]}")
+    conn = db.get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT stock, reserved FROM inventory WHERE item = ?", (item,))
+    row = cursor.fetchone()
+    
+    if row:
+        current_stock = row['stock']
+        print(f" [✓] Acknowledged {item} payment. Current stock: {current_stock}")
+        
+        # Check if depleted
+        if current_stock - row['reserved'] <= 0:
+            ch.exchange_declare(exchange='inventory_events', exchange_type='fanout')
+            publish_depleted(ch, item)
     else:
         print(f" [!] Item '{item}' not found in inventory.")
         
-    save_db(db)
+    conn.close()
 
 def start_consumer():
-    load_db() # Init DB file
-    
     connection = pika.BlockingConnection(pika.ConnectionParameters(host=RABBITMQ_HOST))
     channel = connection.channel()
 
-    # Declare the same exchange
     channel.exchange_declare(exchange='orders', exchange_type='fanout')
     
-    # Create a random queue and bind it to the exchange
     result = channel.queue_declare(queue='', exclusive=True)
     queue_name = result.method.queue
 

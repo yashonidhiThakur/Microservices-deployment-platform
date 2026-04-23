@@ -1,17 +1,27 @@
-import os
-import json
 from fastapi import FastAPI
+from . import db
 
 app = FastAPI(title="Inventory Service")
 
-DB_FILE = os.path.join(os.path.dirname(__file__), "inventory.json")
-
-def load_db():
-    if not os.path.exists(DB_FILE):
-        return {"laptop": 100, "mouse": 50, "keyboard": 30}
-    with open(DB_FILE, "r") as f:
-        return json.load(f)
-
 @app.get("/inventory")
 def get_inventory():
-    return load_db()
+    conn = db.get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT item, stock, price, reserved FROM inventory")
+    rows = cursor.fetchall()
+    conn.close()
+    return {row['item']: row['stock'] for row in rows}
+
+@app.get("/inventory/stock")
+def get_inventory_stock():
+    conn = db.get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT item, (stock - reserved) as available, price FROM inventory")
+    rows = cursor.fetchall()
+    conn.close()
+    return {
+        row['item']: {
+            "available": max(0, row['available']),
+            "price": row['price']
+        } for row in rows
+    }

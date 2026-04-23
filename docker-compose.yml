@@ -12,6 +12,11 @@ services:
       timeout: 10s
       retries: 5
 
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+
   api-gateway:
     build:
       context: .
@@ -19,12 +24,17 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # Swapping localhost for service names!
       - ORDER_SERVICE_URL=http://order-service:8001
-      - INVENTORY_SERVICE_URL=http://inventory-service:8002
+      - INVENTORY_URL=http://inventory-service:8002
+      - AUTH_URL=http://auth-service:8003
+      - CART_URL=http://cart-service:8004
+      - PAYMENT_URL=http://payment-service:8005
     depends_on:
       - order-service
       - inventory-service
+      - auth-service
+      - cart-service
+      - payment-service
 
   order-service:
     build:
@@ -47,7 +57,7 @@ services:
     environment:
       - RABBITMQ_HOST=rabbitmq
     volumes:
-      - inventory_data:/app/inventory_service
+      - ./inventory_service:/app/inventory_service
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -56,14 +66,59 @@ services:
     build:
       context: .
       dockerfile: inventory_service/Dockerfile
-    command: ["python", "inventory_service/consumer.py"]
+    command: ["python", "-m", "inventory_service.consumer"]
     environment:
       - RABBITMQ_HOST=rabbitmq
     volumes:
-      - inventory_data:/app/inventory_service
+      - ./inventory_service:/app/inventory_service
     depends_on:
       rabbitmq:
         condition: service_healthy
 
-volumes:
-  inventory_data:
+  auth-service:
+    build:
+      context: .
+      dockerfile: auth_service/Dockerfile
+    ports:
+      - "8003:8003"
+    environment:
+      - DB_PATH=/app/db/app.db
+    volumes:
+      - ./db:/app/db
+
+  cart-service:
+    build:
+      context: .
+      dockerfile: cart_service/Dockerfile
+    ports:
+      - "8004:8004"
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - INVENTORY_URL=http://inventory-service:8002
+    depends_on:
+      - redis
+      - inventory-service
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: payment_service/Dockerfile
+    ports:
+      - "8005:8005"
+    environment:
+      - AUTH_DB_PATH=/app/db/app.db
+      - INVENTORY_DB_PATH=/app/inventory_service/inventory.db
+      - RABBITMQ_HOST=rabbitmq
+      - CART_URL=http://cart-service:8004
+    volumes:
+      - ./db:/app/db
+      - ./inventory_service:/app/inventory_service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+      cart-service:
+        condition: service_started
+      inventory-service:
+        condition: service_started

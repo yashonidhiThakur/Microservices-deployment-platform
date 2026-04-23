@@ -4,3 +4,4 @@ pika
 python-dotenv
 requests
 httpx
+redis
