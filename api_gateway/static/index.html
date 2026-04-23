@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Microservices Shop</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; }
+        .card { border: 1px solid #ccc; padding: 20px; margin-bottom: 20px; border-radius: 8px; }
+        input, button { padding: 10px; margin: 5px 0; }
+        button { cursor: pointer; background: #007bff; color: white; border: none; border-radius: 4px; }
+        button:hover { background: #0056b3; }
+        pre { background: #f4f4f4; padding: 10px; }
+    </style>
+</head>
+<body>
+    <h1>Microservices Shop</h1>
+    
+    <div class="card">
+        <h2>Inventory</h2>
+        <pre id="inventory-status">Loading...</pre>
+        <button onclick="fetchInventory()">Refresh Inventory</button>
+    </div>
+    
+    <div class="card">
+        <h2>Place Order</h2>
+        <select id="item" style="padding: 10px; margin: 5px 0; border-radius: 4px; border: 1px solid #ccc;">
+            <option value="">Loading items...</option>
+        </select>
+        <input type="number" id="quantity" value="1" min="1" placeholder="Quantity">
+        <button onclick="placeOrder()">Place Order</button>
+        <p id="order-status"></p>
+    </div>
+
+    <script>
+        let currentInventory = {};
+
+        async function fetchInventory() {
+            try {
+                const res = await fetch('/api/inventory');
+                currentInventory = await res.json();
+                document.getElementById('inventory-status').innerText = JSON.stringify(currentInventory, null, 2);
+                
+                // Update the dropdown list dynamically based on inventory
+                const itemSelect = document.getElementById('item');
+                const selectedValue = itemSelect.value; // Remember what was selected
+                
+                itemSelect.innerHTML = ''; // Clear options
+                for (const itemName in currentInventory) {
+                    const option = document.createElement('option');
+                    option.value = itemName;
+                    // Only show in stock items or show all? We can show all and rely on validation
+                    option.text = itemName + " (" + currentInventory[itemName] + " in stock)";
+                    option.dataset.name = itemName; // Store the real name without "(X in stock)"
+                    itemSelect.appendChild(option);
+                }
+                
+                // Restore selection if it still exists
+                if (currentInventory[selectedValue] !== undefined) {
+                    itemSelect.value = selectedValue;
+                }
+            } catch (err) {
+                document.getElementById('inventory-status').innerText = "Error loading inventory";
+            }
+        }
+
+        async function placeOrder() {
+            const itemSelect = document.getElementById('item');
+            const selectedOption = itemSelect.options[itemSelect.selectedIndex];
+            const item = selectedOption ? selectedOption.dataset.name : null;
+            const quantity = parseInt(document.getElementById('quantity').value);
+            const statusEl = document.getElementById('order-status');
+            
+            // Validation Checks
+            if (!item) {
+                statusEl.innerText = "Please select an item.";
+                statusEl.style.color = "red";
+                return;
+            }
+            if (isNaN(quantity) || quantity <= 0) {
+                statusEl.innerText = "Quantity cannot be negative or zero. Please enter a valid amount.";
+                statusEl.style.color = "red";
+                return;
+            }
+            if (quantity > currentInventory[item]) {
+                statusEl.innerText = `${quantity} items are not available. Only ${currentInventory[item]} available. Please give that value.`;
+                statusEl.style.color = "red";
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/orders', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({item, quantity})
+                });
+                const data = await res.json();
+                statusEl.innerText = "Order placed! Response: " + JSON.stringify(data);
+                statusEl.style.color = "green";
+                
+                // Refresh inventory after a short delay to allow RabbitMQ message processing
+                setTimeout(fetchInventory, 500); 
+            } catch (err) {
+                statusEl.innerText = "Failed to place order.";
+                statusEl.style.color = "red";
+            }
+        }
+
+        // Initial fetch
+        fetchInventory();
+    </script>
+</body>
+</html>
