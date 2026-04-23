@@ -1,0 +1,669 @@
+  MICROSERVICES PROJECT  
+Phase 3 — Kubernetes
+Intern Task Delegation Document
+Step-by-step K8s manifests + Blue-Green setup
+Phase
+Status
+Phase 1 — Local Dev
+✅  COMPLETE
+Phase 2 — Docker
+✅  COMPLETE
+Phase 3a — CI/CD Pipeline
+✅  COMPLETE
+Phase 3b — Kubernetes
+🔧  IN PROGRESS — YOUR TASK
+Phase 3c — Blue-Green
+⏳  AFTER THIS STEP
+
+1. What Already Exists
+Before you write a single line of YAML, understand what has already been built. Do NOT change any of this.
+
+1.1 Services Running (6 microservices)
+Service
+Port  |  What it does
+api_gateway
+8000  |  Entry point. Serves frontend HTML. Routes all requests to backend services. Validates tokens.
+auth_service
+8003  |  User login, registration, token validation, wallet balance. Uses SQLite (db/app.db).
+cart_service
+8004  |  Shopping cart. Uses Redis to store cart state. Queries inventory for prices.
+payment_service
+8005  |  Checkout. Atomic DB writes to both app.db and inventory.db. Publishes RabbitMQ events.
+inventory_service
+8002  |  Stock management. SQLite (inventory_service/inventory.db). HTTP API.
+inventory_consumer
+—     |  Worker process (no HTTP). Listens to RabbitMQ 'order.paid'. No port needed.
+
+1.2 Infrastructure Running
+Component
+What it does
+RabbitMQ
+Message broker. payment_service publishes events. inventory_consumer listens. Dashboard on port 15672.
+Redis
+In-memory cache. cart_service stores all cart data here. No persistence needed.
+
+1.3 Shared SQLite Databases (Critical)
+This is the most important thing to understand before writing any manifests. SQLite databases are FILES, not servers. Three services need access to the same files:
+
+Database file
+Services that access it
+db/app.db
+auth_service (read/write)  +  payment_service (read/write)
+inventory_service/inventory.db
+inventory_service (read/write)  +  payment_service (read/write)  +  inventory_consumer (read/write)
+
+⚠️  In Docker Compose these were shared via volume mounts (./db and ./inventory_service folders). In Kubernetes you must use PersistentVolumeClaims (PVCs) with ReadWriteMany access mode so multiple pods can mount the same volume. If you get this wrong, databases will be empty or silently overwritten.
+
+1.4 Environment Variables Already Used
+Every service already uses os.getenv() for URLs. You do NOT change any Python code. You only supply these values through Kubernetes ConfigMaps.
+
+Variable
+Value in Kubernetes (use service DNS names, not localhost)
+INVENTORY_URL
+http://inventory-service:8002
+AUTH_URL
+http://auth-service:8003
+CART_URL
+http://cart-service:8004
+PAYMENT_URL
+http://payment-service:8005
+RABBITMQ_URL
+amqp://guest:guest@rabbitmq-service:5672/
+REDIS_URL
+redis://redis-service:6379
+
+In Docker Compose these were localhost URLs. In Kubernetes, services find each other using their Service object name as DNS. rabbitmq-service, redis-service etc. are the names YOU give to the Service objects you create. The names must match exactly.
+
+1.5 CI/CD Pipeline (Already Done)
+GitHub Actions is already set up and working. On every push to main, it:
+•  Detects which service folder changed
+•  Builds only that service's Docker image
+•  Pushes to Docker Hub with two tags: latest and the git commit SHA
+
+Docker Hub image names (you will use these in your Deployment YAML files):
+Service
+Docker Hub image name
+api_gateway
+YOURUSERNAME/api-gateway:latest
+auth_service
+YOURUSERNAME/auth-service:latest
+cart_service
+YOURUSERNAME/cart-service:latest
+payment_service
+YOURUSERNAME/payment-service:latest
+inventory_service
+YOURUSERNAME/inventory-service:latest
+inventory_consumer
+YOURUSERNAME/inventory-consumer:latest
+
+⚠️  Replace YOURUSERNAME with the actual Docker Hub username. Check the Docker Hub account to confirm the repository names exactly.
+
+2. What You Need to Create
+You will create one new folder at the project root called k8s/. Everything in this section goes inside that folder. You will NOT touch any existing files.
+
+2.1 Full Folder Structure to Create
+k8s/
+├── configmap.yml            ← all env vars in one place
+├── rabbitmq/
+│   ├── deployment.yml
+│   └── service.yml
+├── redis/
+│   ├── deployment.yml
+│   └── service.yml
+├── auth/
+│   ├── deployment.yml
+│   ├── service.yml
+│   └── pvc.yml              ← needs persistent storage for app.db
+├── inventory/
+│   ├── deployment.yml
+│   ├── service.yml
+│   └── pvc.yml              ← needs persistent storage for inventory.db
+├── consumer/
+│   └── deployment.yml       ← worker only, NO service.yml needed
+├── cart/
+│   ├── deployment.yml
+│   └── service.yml
+├── payment/
+│   ├── deployment.yml
+│   └── service.yml          ← payment uses auth PVC and inventory PVC, no own PVC
+└── gateway/
+    ├── deployment.yml
+    └── service.yml          ← NodePort type (the only one your browser can reach)
+
+2.2 The Five Kubernetes Object Types You Will Use
+You only need to understand five types. Every file you create uses one of these.
+
+Object
+What it does / When to use
+ConfigMap
+Holds environment variables. Mounted into pods. One shared configmap.yml for the whole project.
+PersistentVolumeClaim (PVC)
+Requests a chunk of disk that survives pod restarts. Use for any service touching a SQLite file.
+Deployment
+Tells K8s: run this container image, keep it alive, restart if crashes. One per service.
+Service (ClusterIP)
+Gives a Deployment a stable internal DNS name so other pods can reach it. Used by all services except consumer.
+Service (NodePort)
+Same as ClusterIP but also exposes a port on your laptop so your browser can reach it. Only api_gateway uses this.
+
+3. Exact Files — What Each Must Contain
+For each file below, the required fields and their exact values are listed. Write standard Kubernetes YAML. All files use apiVersion, kind, metadata, and spec at minimum.
+
+3.1  k8s/configmap.yml
+This is the most important file. It holds ALL environment variables for ALL services in one place. When a URL changes you edit only this one file.
+
+Field
+Value
+apiVersion
+v1
+kind
+ConfigMap
+metadata.name
+microservices-config
+data.INVENTORY_URL
+http://inventory-service:8002
+data.AUTH_URL
+http://auth-service:8003
+data.CART_URL
+http://cart-service:8004
+data.PAYMENT_URL
+http://payment-service:8005
+data.RABBITMQ_URL
+amqp://guest:guest@rabbitmq-service:5672/
+data.REDIS_URL
+redis://redis-service:6379
+
+Every Deployment file references this ConfigMap using envFrom: configMapRef. This means the pods automatically get all these environment variables injected at startup.
+
+3.2  k8s/rabbitmq/
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+rabbitmq
+spec.replicas
+1
+spec.selector.matchLabels.app
+rabbitmq
+spec.template.metadata.labels.app
+rabbitmq
+spec.template.spec.containers[0].name
+rabbitmq
+spec.template.spec.containers[0].image
+rabbitmq:3-management
+spec.template.spec.containers[0].ports[0].containerPort
+5672
+spec.template.spec.containers[0].ports[1].containerPort
+15672
+resources.requests.memory
+256Mi
+resources.limits.memory
+512Mi
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+rabbitmq-service
+spec.selector.app
+rabbitmq
+spec.type
+ClusterIP
+spec.ports[0].port
+5672  (AMQP — used by services)
+spec.ports[1].port
+15672  (Management UI — optional, expose as NodePort if you want dashboard)
+
+3.3  k8s/redis/
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+redis
+spec.replicas
+1
+containers[0].image
+redis:7-alpine
+containers[0].ports[0].containerPort
+6379
+resources.requests.memory
+64Mi
+resources.limits.memory
+128Mi
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+redis-service
+spec.selector.app
+redis
+spec.type
+ClusterIP
+spec.ports[0].port
+6379
+
+3.4  k8s/auth/
+pvc.yml  (create this FIRST, before the deployment)
+Field
+Value
+kind
+PersistentVolumeClaim
+metadata.name
+auth-db-pvc
+spec.accessModes[0]
+ReadWriteMany
+spec.resources.requests.storage
+500Mi
+spec.storageClassName
+standard  (Minikube default)
+
+⚠️  ReadWriteMany is required because payment_service also mounts this same PVC to access app.db. If you use ReadWriteOnce, payment will fail to start.
+
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+auth-service
+spec.template.metadata.labels.app
+auth-service
+containers[0].image
+YOURUSERNAME/auth-service:latest
+containers[0].ports[0].containerPort
+8003
+envFrom[0].configMapRef.name
+microservices-config
+volumeMounts[0].name
+auth-db-storage
+volumeMounts[0].mountPath
+/app/db
+volumes[0].name
+auth-db-storage
+volumes[0].persistentVolumeClaim.claimName
+auth-db-pvc
+resources.requests.memory
+128Mi
+resources.limits.memory
+256Mi
+
+mountPath /app/db means inside the container, the db/ folder maps to the PVC. This matches where auth_service expects to find app.db. Verify this path matches the Dockerfile WORKDIR + db/ location.
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+auth-service
+spec.selector.app
+auth-service
+spec.type
+ClusterIP
+spec.ports[0].port
+8003
+spec.ports[0].targetPort
+8003
+
+3.5  k8s/inventory/
+pvc.yml
+Field
+Value
+kind
+PersistentVolumeClaim
+metadata.name
+inventory-db-pvc
+spec.accessModes[0]
+ReadWriteMany
+spec.resources.requests.storage
+500Mi
+spec.storageClassName
+standard
+
+⚠️  Three pods mount this PVC: inventory-service, inventory-consumer, and payment-service. All three write to inventory.db. ReadWriteMany is mandatory.
+
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+inventory-service
+spec.template.metadata.labels.app
+inventory-service
+containers[0].image
+YOURUSERNAME/inventory-service:latest
+containers[0].ports[0].containerPort
+8002
+envFrom[0].configMapRef.name
+microservices-config
+volumeMounts[0].name
+inventory-db-storage
+volumeMounts[0].mountPath
+/app/inventory_service
+volumes[0].persistentVolumeClaim.claimName
+inventory-db-pvc
+resources.requests.memory
+128Mi
+resources.limits.memory
+256Mi
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+inventory-service
+spec.selector.app
+inventory-service
+spec.type
+ClusterIP
+spec.ports[0].port
+8002
+spec.ports[0].targetPort
+8002
+
+3.6  k8s/consumer/
+deployment.yml  (no service.yml — this is a worker, not a server)
+Field
+Value
+kind
+Deployment
+metadata.name
+inventory-consumer
+spec.template.metadata.labels.app
+inventory-consumer
+containers[0].image
+YOURUSERNAME/inventory-consumer:latest
+containers[0].command
+["python", "consumer.py"]   ← override default CMD
+envFrom[0].configMapRef.name
+microservices-config
+volumeMounts[0].mountPath
+/app/inventory_service
+volumes[0].persistentVolumeClaim.claimName
+inventory-db-pvc
+resources.requests.memory
+64Mi
+resources.limits.memory
+128Mi
+restartPolicy (via spec)
+Always  (default, keep it — must stay alive)
+
+The consumer uses the same Docker image as inventory-service but runs consumer.py instead of main.py. The command field overrides whatever CMD is in the Dockerfile. Confirm what the Dockerfile CMD is before deciding if you need to override it.
+
+3.7  k8s/cart/
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+cart-service
+spec.template.metadata.labels.app
+cart-service
+containers[0].image
+YOURUSERNAME/cart-service:latest
+containers[0].ports[0].containerPort
+8004
+envFrom[0].configMapRef.name
+microservices-config
+resources.requests.memory
+128Mi
+resources.limits.memory
+256Mi
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+cart-service
+spec.selector.app
+cart-service
+spec.type
+ClusterIP
+spec.ports[0].port
+8004
+spec.ports[0].targetPort
+8004
+
+3.8  k8s/payment/
+deployment.yml  (mounts BOTH PVCs — no own PVC)
+Field
+Value
+kind
+Deployment
+metadata.name
+payment-service
+spec.template.metadata.labels.app
+payment-service
+containers[0].image
+YOURUSERNAME/payment-service:latest
+containers[0].ports[0].containerPort
+8005
+envFrom[0].configMapRef.name
+microservices-config
+volumeMounts[0].name
+auth-db-storage  →  mountPath: /app/db
+volumeMounts[1].name
+inventory-db-storage  →  mountPath: /app/inventory_service
+volumes[0].persistentVolumeClaim.claimName
+auth-db-pvc
+volumes[1].persistentVolumeClaim.claimName
+inventory-db-pvc
+resources.requests.memory
+128Mi
+resources.limits.memory
+256Mi
+
+🚫  Payment mounts TWO PVCs. Both auth-db-pvc and inventory-db-pvc must use ReadWriteMany. If either PVC was created with ReadWriteOnce, the payment pod will fail to start with a Multi-Attach error. You cannot fix this without deleting and recreating the PVC.
+
+service.yml
+Field
+Value
+kind
+Service
+metadata.name
+payment-service
+spec.selector.app
+payment-service
+spec.type
+ClusterIP
+spec.ports[0].port
+8005
+spec.ports[0].targetPort
+8005
+
+3.9  k8s/gateway/
+deployment.yml
+Field
+Value
+kind
+Deployment
+metadata.name
+api-gateway
+spec.template.metadata.labels.app
+api-gateway
+containers[0].image
+YOURUSERNAME/api-gateway:latest
+containers[0].ports[0].containerPort
+8000
+envFrom[0].configMapRef.name
+microservices-config
+resources.requests.memory
+128Mi
+resources.limits.memory
+256Mi
+
+service.yml  (NodePort — the ONLY service your browser can reach)
+Field
+Value
+kind
+Service
+metadata.name
+gateway-service
+spec.selector.app
+api-gateway
+spec.type
+NodePort
+spec.ports[0].port
+8000
+spec.ports[0].targetPort
+8000
+spec.ports[0].nodePort
+30000  (range must be 30000–32767)
+
+NodePort 30000 means you access the app at http://$(minikube ip):30000 in your browser. Run 'minikube ip' to get the IP. Or use 'minikube service gateway-service' which opens the browser automatically.
+
+4. Blue-Green Preparation (Do This Now, Use Later)
+Blue-green deployment is Step 3. But you must design the manifests NOW so you do not have to rewrite them later. This requires one small addition to every Deployment you write.
+
+4.1 What Blue-Green Is (Brief)
+You run two identical environments simultaneously — Blue (currently live) and Green (new version). Traffic goes to Blue. You deploy the new version to Green. You run a smoke test on Green. If it passes, you switch traffic from Blue to Green instantly by changing a label selector on the Service. Zero downtime. If Green is broken, Blue is still live — you just don't switch.
+
+4.2 The One Label You Must Add to Every Deployment
+In the spec.template.metadata.labels section of every Deployment, add this label alongside the existing app label:
+
+spec:
+  template:
+    metadata:
+      labels:
+        app: payment-service     ← already there
+        slot: blue               ← ADD THIS to every deployment
+
+Every Service selector currently matches on app label only. In Step 3 (blue-green), you will add slot: blue to every Service selector. When you deploy a green version, you create new Deployments with slot: green and switch the selectors. This is the entire blue-green mechanism.
+
+4.3 Why This Must Be Done Now
+If you forget this label and add it later, you must update all Deployments AND Services at once, and you risk a brief outage during that update. Adding slot: blue now costs you one extra line per file and saves significant complexity later.
+⚠️  Do not skip adding slot: blue to every Deployment. This is the only thing that connects Step 2 to Step 3 cleanly.
+
+5. Order to Apply Everything
+Kubernetes objects have dependencies. If you apply a Deployment before its PVC exists, it will hang waiting. Apply in this exact order.
+
+5.1 Prerequisites (One-Time Setup)
+1.  Install Minikube on the laptop that will run the demo.
+# macOS
+brew install minikube
+
+# Windows — download from https://minikube.sigs.k8s.io/docs/start/
+
+2.  Start Minikube with enough resources for blue+green later.
+minikube start --memory=10240 --cpus=4
+
+⚠️  10GB RAM allocation leaves ~6GB for your OS. This is the minimum safe value for blue-green with 6 services running twice. Do not reduce it.
+
+3.  Verify kubectl is working.
+kubectl get nodes
+# Should show: minikube   Ready   control-plane   ...
+
+4.  Initialize the databases before any pods start. Run this once from the project root on your laptop (not inside a pod).
+python init_db.py
+
+🚫  The SQLite databases must exist before pods start. If auth-service or inventory-service starts with an empty PVC, they will either crash or create a blank database, corrupting the demo. init_db.py must run first.
+
+5.2 Apply Order
+1.  ConfigMap first — everything else depends on it.
+kubectl apply -f k8s/configmap.yml
+
+2.  PVCs second — Deployments that need storage can't start without these.
+kubectl apply -f k8s/auth/pvc.yml
+kubectl apply -f k8s/inventory/pvc.yml
+
+3.  Infrastructure (RabbitMQ and Redis) — services depend on these.
+kubectl apply -f k8s/rabbitmq/
+kubectl apply -f k8s/redis/
+
+4.  Wait for RabbitMQ and Redis to be fully ready before proceeding.
+kubectl wait --for=condition=ready pod -l app=rabbitmq --timeout=120s
+kubectl wait --for=condition=ready pod -l app=redis --timeout=60s
+
+5.  Auth and Inventory services — payment depends on both.
+kubectl apply -f k8s/auth/
+kubectl apply -f k8s/inventory/
+
+6.  Inventory consumer — depends on RabbitMQ and inventory PVC.
+kubectl apply -f k8s/consumer/
+
+7.  Cart and Payment — cart depends on Redis and inventory, payment depends on auth and inventory.
+kubectl apply -f k8s/cart/
+kubectl apply -f k8s/payment/
+
+8.  Gateway last — it routes to all other services.
+kubectl apply -f k8s/gateway/
+
+5.3 Verify Everything Is Running
+kubectl get pods
+# All pods should show STATUS: Running
+# consumer will show Running but no READY port — that is correct
+
+kubectl get services
+# Should list all services with their ClusterIPs
+# gateway-service should show NodePort with 8000:30000/TCP
+
+minikube service gateway-service
+# Opens browser to the frontend UI — this is your demo working
+
+6. Common Errors and How to Fix Them
+These are the errors most likely to happen. Check here before asking for help.
+
+Error
+Cause and Fix
+ImagePullBackOff
+Docker Hub image name is wrong or image was never pushed. Run: kubectl describe pod <podname> to see exact error. Check Docker Hub for the correct image name and tag.
+CrashLoopBackOff
+The container starts then crashes. Run: kubectl logs <podname> to see the Python traceback. Usually a missing env var or wrong DB path.
+Pending (PVC)
+PVC is not bound. Run: kubectl get pvc — if status is Pending, Minikube storage provisioner may not be running. Run: minikube addons enable default-storageclass
+Multi-Attach error
+A PVC created as ReadWriteOnce is being claimed by two pods. Delete the PVC and recreate with ReadWriteMany. Warning: this deletes the data on that PVC.
+Connection refused (service)
+A pod is trying to reach another service before it is ready. Check kubectl get pods — the target service pod may still be starting. Or the Service name in configmap.yml does not match the Service metadata.name.
+Empty database / login fails
+init_db.py was not run before pods started, or it ran but wrote to the wrong path. Check that the PVC is mounted at the correct path inside the container. Run: kubectl exec -it <auth-pod> -- ls /app/db to verify app.db exists.
+consumer not processing events
+Check logs: kubectl logs <consumer-pod>. Usually RABBITMQ_URL is wrong or RabbitMQ is not yet ready. Consumer has no retry logic — if it starts before RabbitMQ it exits. Use kubectl rollout restart deployment/inventory-consumer after RabbitMQ is confirmed running.
+
+7. Handoff Checklist
+Before you hand this back, verify every item below. Do not mark done until you have actually run the command and seen the expected output.
+
+
+Check
+How to Verify
+□  All YAML files created in k8s/ folder
+ls k8s/ — should show all 8 subdirectories + configmap.yml
+□  Every Deployment has slot: blue label
+grep -r 'slot: blue' k8s/ — should return one line per deployment
+□  Both PVCs use ReadWriteMany
+grep -r 'ReadWriteMany' k8s/ — should return auth/pvc.yml and inventory/pvc.yml
+□  Minikube running with 10GB RAM
+minikube status — should show Running
+□  init_db.py ran successfully
+No errors in output. app.db file exists in db/ folder.
+□  kubectl get pods shows all Running
+No CrashLoopBackOff, no Pending, no ImagePullBackOff
+□  kubectl get services shows all services
+gateway-service shows NodePort 30000
+□  Browser can reach the frontend
+minikube service gateway-service opens the UI
+□  Login works in the UI
+Can log in with a test user created by init_db.py
+□  Cart works
+Can add item to cart, cart shows items
+□  Checkout works
+Payment goes through, inventory decrements
+□  Consumer processes events
+kubectl logs <consumer-pod> shows 'order.paid received' after a checkout
+
+If any step fails, document exactly which kubectl command you ran and paste the full error output. Do not guess at fixes without sharing the error first.

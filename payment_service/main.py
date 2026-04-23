@@ -6,7 +6,7 @@ import os
 import pika
 import json
 import httpx
-# checking if the pipeline is working
+
 app = FastAPI(title="Payment Service")
 
 AUTH_DB_PATH = os.getenv("AUTH_DB_PATH", "db/app.db")
