@@ -63,3 +63,13 @@ You will need four separate terminal windows to run everything:
    ```
 
 *Ensure RabbitMQ is running on your machine (default port 5672) before starting the consumer or order service!*
+
+## Version 2 (Dockerized Phase 2)
+Changes made from Phase 1 to move to Phase 2, strictly following the "zero application code changes" rule:
+- **`docker-compose.yml`**: Created in the root directory to orchestrate all services including a containerized `rabbitmq`.
+- **`api_gateway/Dockerfile`**: Added to build the API Gateway container.
+- **`order_service/Dockerfile`**: Added to build the Order Service container.
+- **`inventory_service/Dockerfile`**: Added to build the Inventory Service (this single image is reused to spin up two separate containers: one for the HTTP server and one for the RabbitMQ consumer).
+- **Environment Variable Swap**: Swapped `localhost` for Docker service names (`order-service`, `inventory-service`, `rabbitmq`) inside `docker-compose.yml`. Because we used `os.getenv()` everywhere in Phase 1, the app code didn't need to be touched.
+- **Volume Sharing (`inventory_data`)**: Since the Inventory HTTP server and the Inventory Consumer run in different containers now, they need a way to share the `inventory.json` file. A Docker named volume `inventory_data` is mounted to `/app/inventory_service` in both containers, allowing them to share the file seamlessly.
+- **Healthchecks**: Added a RabbitMQ healthcheck in `docker-compose.yml` to prevent consumer containers from crashing before RabbitMQ finishes booting up.

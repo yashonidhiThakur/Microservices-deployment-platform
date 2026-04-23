@@ -1,0 +1,69 @@
+version: '3.8'
+
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api_gateway/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      # Swapping localhost for service names!
+      - ORDER_SERVICE_URL=http://order-service:8001
+      - INVENTORY_SERVICE_URL=http://inventory-service:8002
+    depends_on:
+      - order-service
+      - inventory-service
+
+  order-service:
+    build:
+      context: .
+      dockerfile: order_service/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  inventory-service:
+    build:
+      context: .
+      dockerfile: inventory_service/Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+    volumes:
+      - inventory_data:/app/inventory_service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  inventory-consumer:
+    build:
+      context: .
+      dockerfile: inventory_service/Dockerfile
+    command: ["python", "inventory_service/consumer.py"]
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+    volumes:
+      - inventory_data:/app/inventory_service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  inventory_data:
