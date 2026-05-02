@@ -5,6 +5,7 @@ metadata:
 spec:
   selector:
     app: auth-service
+    slot: blue
   type: ClusterIP
   ports:
     - port: 8003

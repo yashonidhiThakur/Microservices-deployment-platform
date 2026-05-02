@@ -1,0 +1,494 @@
+Phase 1 Delegation — Complete Intern Manual
+
+What This Document Is
+This is your complete guide for Phase 1 of the blue-green deployment setup. You are not expected to know anything about Kubernetes or blue-green deployments before reading this. Every step is explained from scratch. Every command is written out in full. Every expected output is shown so you know if something worked or failed.
+Read the entire document once before doing anything. Then follow it step by step.
+
+Context — What Has Been Built So Far
+This project is a microservices e-commerce application. It has 6 Python (FastAPI) services that talk to each other:
+api_gateway — The front door. Serves the HTML frontend to the browser. Routes all requests to the correct backend service. Runs on port 8000.
+auth_service — Handles user login, registration, and tokens. Runs on port 8003. Uses a SQLite database file called app.db stored in the db/ folder.
+cart_service — Manages shopping carts. Runs on port 8004. Uses Redis (an in-memory store) to save cart data.
+payment_service — Handles checkout. Runs on port 8005. This service is special — it writes to BOTH the auth database (app.db) and the inventory database (inventory.db) during a checkout.
+inventory_service — Manages product stock. Runs on port 8002. Uses a SQLite database file called inventory.db stored in the inventory_service/ folder.
+inventory_consumer — A background worker. Has no HTTP port. It listens to RabbitMQ (a message queue) for "order paid" events and updates inventory accordingly.
+There are also two infrastructure components:
+RabbitMQ — A message queue. payment_service sends messages here. inventory_consumer reads from here.
+Redis — An in-memory cache. cart_service stores all cart data here.
+
+What Has Already Been Completed
+Phase 1 (Local Development) — All 6 services run on localhost. Full demo works: login, add to cart, checkout, inventory decrements.
+Phase 2 (Docker) — Every service has a Dockerfile. A docker-compose.yml file runs everything together. docker-compose up --build works and the demo works through Docker.
+Phase 3a (CI/CD Pipeline 1) — GitHub Actions is set up. Every time code is pushed to the main branch, it automatically detects which service changed, builds only that service's Docker image, and pushes it to Docker Hub. This is working and tested.
+Kubernetes manifests — YAML files exist in the k8s/ folder for every service. These tell Kubernetes how to run each service, how to connect them, and where to store data. Minikube (local Kubernetes) has been set up and the full demo works on Kubernetes.
+
+What Phase 1 (Your Task) Is
+Phase 1 of the blue-green setup is purely about adding labels and creating one new config file. You are not deploying anything new. You are not changing any Python code. You are not changing any Dockerfiles.
+You are doing two things:
+Thing 1 — Adding a label called slot: blue to every Kubernetes Deployment and every Kubernetes Service.
+Thing 2 — Creating one new Kubernetes ConfigMap file called active-slot-configmap.yml and applying it to the cluster.
+That is literally all Phase 1 is. But you need to understand WHY before you do it, otherwise you will not understand if something is wrong.
+
+Why These Labels Exist — The Blue-Green Concept
+Blue-green deployment is a technique where you run two identical copies of your entire application at the same time. One copy is called "blue" and one is called "green". At any point, only one of them is serving real traffic to users. The other is idle or being updated.
+When you want to deploy a new version of the application, you deploy it to the idle slot (say green), test it, and if it's healthy, you switch all traffic from blue to green. Instantly. No downtime. If something is wrong with green, you never switch, and users never see the broken version. Blue stays live.
+The way Kubernetes switches traffic between blue and green is through label selectors. Every Service in Kubernetes has a selector — it says "send traffic to pods that have these labels." Right now, the Services just select on app: payment-service for example. After your changes, they will select on BOTH app: payment-service AND slot: blue. When we want to switch to green, we change the selector to slot: green. That one change is the entire traffic switch.
+This is why you need to add slot: blue to everything now. Without this label, the switching mechanism has nothing to work with.
+The active-slot ConfigMap is the single source of truth that records which slot is currently live. It contains one value: either "blue" or "green". Every automated pipeline reads this first before doing anything.
+
+Your Environment Setup
+Before you touch any files, make sure your environment is correct.
+You need:
+The project repository cloned on your machine
+Minikube installed and running
+kubectl installed and working
+The full Kubernetes deployment already applied and working (this was done before your task)
+Verify your environment is ready by running these commands:
+minikube status
+
+Expected output:
+minikube
+type: Control Plane
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+
+If minikube is not running, start it with:
+minikube start --memory=10240 --cpus=4
+
+Then run:
+kubectl get pods
+
+Expected output (all pods should show Running, nothing should show Error or CrashLoopBackOff):
+NAME                                  READY   STATUS    RESTARTS   AGE
+api-gateway-xxxxx                     1/1     Running   0          10m
+auth-service-xxxxx                    1/1     Running   0          10m
+cart-service-xxxxx                    1/1     Running   0          10m
+payment-service-xxxxx                 1/1     Running   0          10m
+inventory-service-xxxxx               1/1     Running   0          10m
+inventory-consumer-xxxxx              1/1     Running   0          10m
+rabbitmq-xxxxx                        1/1     Running   0          10m
+redis-xxxxx                           1/1     Running   0          10m
+
+If any pod shows anything other than Running, stop here and report which pod is failing before doing anything else.
+Then verify the demo works end to end:
+minikube service gateway-service
+
+This opens the browser. Log in, add something to cart, complete a checkout. If this works, your starting point is confirmed good.
+
+The k8s/ Folder Structure
+Your project has a k8s/ folder at the root. Here is what it currently looks like:
+k8s/
+├── configmap.yml
+├── rabbitmq/
+│   ├── deployment.yml
+│   └── service.yml
+├── redis/
+│   ├── deployment.yml
+│   └── service.yml
+├── auth/
+│   ├── deployment.yml
+│   ├── service.yml
+│   └── pvc.yml
+├── inventory/
+│   ├── deployment.yml
+│   ├── service.yml
+│   └── pvc.yml
+├── consumer/
+│   └── deployment.yml
+├── cart/
+│   ├── deployment.yml
+│   └── service.yml
+├── payment/
+│   ├── deployment.yml
+│   └── service.yml
+└── gateway/
+    ├── deployment.yml
+    └── service.yml
+
+You will be editing the deployment.yml and service.yml files inside each service folder. You will also create one new file at the root of k8s/.
+
+Understanding the Files You Will Edit
+Every deployment.yml file has a section that looks like this:
+spec:
+  selector:
+    matchLabels:
+      app: some-service-name
+  template:
+    metadata:
+      labels:
+        app: some-service-name
+
+There are two places here that have labels. Both need slot: blue added.
+The spec.selector.matchLabels section is how the Deployment finds its own pods. The spec.template.metadata.labels section is what gets stamped onto every pod that the Deployment creates.
+After your edit, it should look like this:
+spec:
+  selector:
+    matchLabels:
+      app: some-service-name
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: some-service-name
+        slot: blue
+
+Every service.yml file has a section that looks like this:
+spec:
+  selector:
+    app: some-service-name
+
+After your edit it should look like this:
+spec:
+  selector:
+    app: some-service-name
+    slot: blue
+
+That is the entire change. Same pattern, repeated for every file.
+
+Step by Step — Every File to Edit
+Work through these one at a time. Do not rush. After editing each file, read it back to make sure the indentation is correct. YAML is whitespace-sensitive — wrong indentation breaks everything silently.
+
+File 1 — k8s/gateway/deployment.yml
+Open the file. Find the spec.selector.matchLabels section and the spec.template.metadata.labels section. Add slot: blue to both. The indentation of slot: blue must match the indentation of app:.
+What it looks like before:
+spec:
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+
+What it must look like after:
+spec:
+  selector:
+    matchLabels:
+      app: api-gateway
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        slot: blue
+
+
+File 2 — k8s/gateway/service.yml
+Open the file. Find the spec.selector section. Add slot: blue.
+Before:
+spec:
+  selector:
+    app: api-gateway
+
+After:
+spec:
+  selector:
+    app: api-gateway
+    slot: blue
+
+
+File 3 — k8s/auth/deployment.yml
+Same change as gateway deployment. Find both label sections, add slot: blue to each.
+Before:
+spec:
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+
+After:
+spec:
+  selector:
+    matchLabels:
+      app: auth-service
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: auth-service
+        slot: blue
+
+
+File 4 — k8s/auth/service.yml
+Before:
+spec:
+  selector:
+    app: auth-service
+
+After:
+spec:
+  selector:
+    app: auth-service
+    slot: blue
+
+
+File 5 — k8s/cart/deployment.yml
+Before:
+spec:
+  selector:
+    matchLabels:
+      app: cart-service
+  template:
+    metadata:
+      labels:
+        app: cart-service
+
+After:
+spec:
+  selector:
+    matchLabels:
+      app: cart-service
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: cart-service
+        slot: blue
+
+
+File 6 — k8s/cart/service.yml
+Before:
+spec:
+  selector:
+    app: cart-service
+
+After:
+spec:
+  selector:
+    app: cart-service
+    slot: blue
+
+
+File 7 — k8s/payment/deployment.yml
+Before:
+spec:
+  selector:
+    matchLabels:
+      app: payment-service
+  template:
+    metadata:
+      labels:
+        app: payment-service
+
+After:
+spec:
+  selector:
+    matchLabels:
+      app: payment-service
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        slot: blue
+
+
+File 8 — k8s/payment/service.yml
+Before:
+spec:
+  selector:
+    app: payment-service
+
+After:
+spec:
+  selector:
+    app: payment-service
+    slot: blue
+
+
+File 9 — k8s/inventory/deployment.yml
+Before:
+spec:
+  selector:
+    matchLabels:
+      app: inventory-service
+  template:
+    metadata:
+      labels:
+        app: inventory-service
+
+After:
+spec:
+  selector:
+    matchLabels:
+      app: inventory-service
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: inventory-service
+        slot: blue
+
+
+File 10 — k8s/inventory/service.yml
+Before:
+spec:
+  selector:
+    app: inventory-service
+
+After:
+spec:
+  selector:
+    app: inventory-service
+    slot: blue
+
+
+File 11 — k8s/consumer/deployment.yml
+The consumer has no service.yml so you only edit the deployment. Same pattern.
+Before:
+spec:
+  selector:
+    matchLabels:
+      app: inventory-consumer
+  template:
+    metadata:
+      labels:
+        app: inventory-consumer
+
+After:
+spec:
+  selector:
+    matchLabels:
+      app: inventory-consumer
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: inventory-consumer
+        slot: blue
+
+The consumer has no service.yml — do not create one. It is a background worker with no HTTP port, so it needs no Service object.
+
+File 12 — Create k8s/active-slot-configmap.yml (new file)
+This file does not exist yet. Create it at k8s/active-slot-configmap.yml with exactly this content:
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: active-slot
+data:
+  slot: blue
+
+Do not change anything. Do not add spaces or extra lines. Save it exactly as shown.
+
+Quick Sanity Check Before Applying
+Before applying anything to Kubernetes, run this command from the project root to verify you edited all the right files:
+grep -r "slot: blue" k8s/
+
+You should see output with exactly these files listed:
+k8s/active-slot-configmap.yml:  slot: blue
+k8s/gateway/deployment.yml:      slot: blue
+k8s/gateway/deployment.yml:      slot: blue
+k8s/gateway/service.yml:         slot: blue
+k8s/auth/deployment.yml:         slot: blue
+k8s/auth/deployment.yml:         slot: blue
+k8s/auth/service.yml:            slot: blue
+k8s/cart/deployment.yml:         slot: blue
+k8s/cart/deployment.yml:         slot: blue
+k8s/cart/service.yml:            slot: blue
+k8s/payment/deployment.yml:      slot: blue
+k8s/payment/deployment.yml:      slot: blue
+k8s/payment/service.yml:         slot: blue
+k8s/inventory/deployment.yml:    slot: blue
+k8s/inventory/deployment.yml:    slot: blue
+k8s/inventory/service.yml:       slot: blue
+k8s/consumer/deployment.yml:     slot: blue
+k8s/consumer/deployment.yml:     slot: blue
+
+Each deployment file appears twice (once for matchLabels, once for template labels). Each service file appears once. The configmap appears once.
+If any file is missing from this list, go back and add the label to that file before continuing.
+
+Applying Everything to Kubernetes
+Now apply all the changes to your running Minikube cluster. Run these commands in this exact order:
+kubectl apply -f k8s/active-slot-configmap.yml
+
+Expected output:
+configmap/active-slot created
+
+Now reapply all service and deployment files to pick up the new labels:
+kubectl apply -f k8s/gateway/
+kubectl apply -f k8s/auth/
+kubectl apply -f k8s/cart/
+kubectl apply -f k8s/payment/
+kubectl apply -f k8s/inventory/
+kubectl apply -f k8s/consumer/
+
+Each command will output something like:
+deployment.apps/api-gateway configured
+service/gateway-service configured
+
+The word "configured" means it updated an existing object. The word "created" means it made a new one. Both are correct. If you see "unchanged" that means nothing changed in that file — also fine.
+If you see the word "error" in any output, stop and copy the full error message before doing anything else.
+After applying, Kubernetes will restart the pods to pick up the new labels. Wait about 30 seconds then run:
+kubectl get pods
+
+All pods should return to Running status. If any pod is stuck in Terminating or ContainerCreating for more than 2 minutes, something is wrong — report it.
+
+Verifying Phase 1 Is Complete
+Run each of these verification commands and confirm the output matches exactly.
+Verification 1 — ConfigMap exists with correct value:
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+
+Expected output:
+blue
+
+Verification 2 — Pods have the slot label:
+kubectl get pods --show-labels
+
+Every pod row should have slot=blue in the LABELS column. If any pod is missing it, reapply that service's deployment.yml.
+Verification 3 — Services have the slot selector:
+kubectl describe service payment-service | grep -A5 "Selector"
+
+Expected output:
+Selector:  app=payment-service,slot=blue
+
+Run the same for auth-service, cart-service, inventory-service, gateway-service.
+Verification 4 — The demo still works:
+minikube service gateway-service
+
+Browser opens. Log in. Add item to cart. Complete checkout. Inventory decrements. If this works, Phase 1 is fully complete.
+
+What To Do If Something Breaks
+Problem: Pod stuck in CrashLoopBackOff after applying
+This means the pod is starting and immediately crashing. The label change should not cause this — if it happens, the deployment YAML probably has a formatting error. Run:
+kubectl describe pod <pod-name>
+
+Look at the Events section at the bottom. Copy the error and report it.
+Problem: Pod stuck in Pending
+Usually means the PVC (persistent storage) is not available. Run:
+kubectl get pvc
+
+All PVCs should show Bound status. If any show Pending, report it.
+Problem: Service selector not showing slot=blue
+You edited the service.yml but forgot to apply it. Run:
+kubectl apply -f k8s/<service-folder>/service.yml
+
+Problem: grep shows a file is missing slot: blue
+You missed that file. Open it, add the label in both the correct places, save, and reapply.
+Problem: Demo broken after applying — login fails or checkout fails
+This is the most serious issue. It means the selector change caused a Service to lose connection to its pods. Run:
+kubectl get pods --show-labels | grep -v "slot=blue"
+
+If any application pod is missing the slot=blue label, its Service can no longer reach it. Reapply that pod's deployment.yml and wait for it to restart.
+
+Committing Your Changes
+Once all verifications pass, commit and push:
+git add k8s/
+git commit -m "phase 3b: add slot:blue labels for blue-green deployment"
+git push origin main
+
+This will trigger Pipeline 1 (the CI/CD build pipeline). Since you only changed k8s/ YAML files and not any service source code, all build jobs will be skipped — only detect-changes will run. That is correct and expected.
+
+What Comes Next (Brief Overview for Context)
+You are done with Phase 1. Here is what the remaining phases do so you understand the bigger picture.
+Phase 2 — Health Check Script
+A shell script called scripts/health-check.sh will be written. It hits the /health endpoint of all 6 services and returns success only if all 6 respond with HTTP 200. Before Phase 2 can work, every Python service needs a /health endpoint added to its main.py. Phase 2 tests this script manually before it is used in any pipeline.
+Phase 3 — Pipeline 2 (Deploy Green + Health Check + Notification)
+A new GitHub Actions pipeline called deploy-green.yml is written. It triggers automatically every time Pipeline 1 (the build pipeline) completes successfully. It deploys all 6 services to the green slot (separate pods running alongside blue), runs the health check script against green, and sends a Gmail notification saying either "green is healthy and ready to switch" or "green failed, blue is still live." Blue is never touched. Traffic never moves. This pipeline's only job is to prove green is healthy and have it warm and waiting.
+Phase 4 — Pipeline 3 (Traffic Switch + Automatic Rollback)
+A manual GitHub Actions pipeline called switch-traffic.yml is written. A human triggers this when they have seen the "green is healthy" notification and want to switch. The pipeline first verifies green is still healthy, then switches all Service selectors from slot: blue to slot: green and updates the active-slot ConfigMap to "green." It waits 30 seconds and runs health checks again on the now-live green. If those pass, the switch is complete and a success notification is sent. Blue pods are kept running idle for instant rollback. If the post-switch health check fails, the pipeline automatically switches all selectors back to blue, reverts the ConfigMap, tears down the broken green pods, and sends a failure notification. The human never has to do anything for rollback — it is fully automatic.
+The reason all four phases are separated is the same reason the overall project was built in phases — if something breaks in Phase 3, you know it is a pipeline problem and not a Kubernetes problem, because Kubernetes was proven working in Phase 1 and Phase 2. Each phase has one new moving part. That is what makes debugging fast.

@@ -5,6 +5,7 @@ metadata:
 spec:
   selector:
     app: api-gateway
+    slot: blue
   type: NodePort
   ports:
     - port: 8000

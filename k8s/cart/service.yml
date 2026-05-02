@@ -5,6 +5,7 @@ metadata:
 spec:
   selector:
     app: cart-service
+    slot: blue
   type: ClusterIP
   ports:
     - port: 8004

@@ -7,6 +7,7 @@ spec:
   selector:
     matchLabels:
       app: cart-service
+      slot: blue
   template:
     metadata:
       labels:
