@@ -1,0 +1,617 @@
+# Phase 2 Delegation — Complete Intern Manual
+
+---
+
+## What This Document Is
+
+This is your complete guide for Phase 2 of the blue-green deployment setup. You do not need to know anything about shell scripting, Kubernetes, or health checks before reading this. Every step is explained from scratch. Every command is written out in full. Every expected output is shown so you know exactly whether something worked or failed.
+
+Read the entire document once before doing anything. Then follow it step by step.
+
+---
+
+## Context — What Has Been Built So Far
+
+Before you start, understand the full picture of what exists and what you are building on top of.
+
+**The application** is a microservices e-commerce system with 6 Python services: api_gateway, auth_service, cart_service, payment_service, inventory_service, and inventory_consumer. They run on Kubernetes (Minikube on a laptop).
+
+**Phase 1 (Local Dev), Phase 2 (Docker), Phase 3a (CI/CD Pipeline 1)** are all complete. The application runs fully on Kubernetes. A GitHub Actions pipeline automatically builds and pushes Docker images to Docker Hub whenever code is pushed to main.
+
+**Phase 3b Step 1 (Blue-Green Labels)** is complete. Every Kubernetes Deployment and Service now has a `slot: blue` label. A ConfigMap called `active-slot` exists in the cluster and contains the value "blue". This is the foundation of the blue-green switching mechanism.
+
+---
+
+## What Phase 2 Is and Why It Exists
+
+Phase 2 has one job: **prove that you can check whether all 6 services are healthy, before wiring anything into an automated pipeline.**
+
+Here is the problem it solves. Later in Phase 3, a GitHub Actions pipeline will automatically deploy a new version of the application to the "green" slot and run health checks to decide if it is safe to switch traffic. If those health checks fail inside the pipeline, you will have two possible causes: either the health check logic itself is broken, or the pipeline setup is broken. You cannot tell which one caused the failure.
+
+Phase 2 eliminates that ambiguity. By writing and testing the health check script manually first, you prove the logic works correctly in isolation. If it then fails in a pipeline, you know with certainty it is a pipeline problem, not a health check problem. This is the same principle used throughout this entire project — each phase isolates one new moving part.
+
+Phase 2 involves three things:
+
+**Thing 1** — Add a `/health` endpoint to every service's Python code. Right now the services have no health endpoint. The health check script needs something to call.
+
+**Thing 2** — Push that code change so Pipeline 1 builds and pushes new Docker images containing the health endpoints.
+
+**Thing 3** — Write a shell script called `health-check.sh` and run it manually against your running Kubernetes cluster to confirm all 5 services respond healthy.
+
+---
+
+## Understanding What a Health Endpoint Is
+
+A health endpoint is the simplest possible API route. When you call it, it returns HTTP status 200 and a JSON body saying the service is alive. That is all it does. It does not check databases, it does not check other services, it does not do any business logic. It just says "I am running and able to respond to requests."
+
+In FastAPI (the Python framework all services use), it looks like this:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+When the health check script calls `http://service-address/health` and gets back HTTP 200, it knows the service is running. If it gets anything else — a timeout, a connection error, a 500 error — it knows the service is broken.
+
+---
+
+## Understanding What the Health Check Script Does
+
+The script cannot call the services directly by their Kubernetes internal addresses because those addresses only exist inside the cluster. Your laptop is outside the cluster.
+
+The way to reach a service from outside Kubernetes is called port-forwarding. `kubectl port-forward` creates a temporary tunnel from a port on your laptop to a port on a service inside the cluster. For example:
+
+```
+kubectl port-forward service/auth-service 9003:8003
+```
+
+This means: anything you send to `localhost:9003` on your laptop gets forwarded to `auth-service` on port 8003 inside the cluster. The tunnel stays open as long as the kubectl command is running.
+
+The script does this for each service: opens a port-forward tunnel in the background, waits 3 seconds for the tunnel to establish, calls the health endpoint through the tunnel, then kills the tunnel. It does this for all 5 services (consumer has no HTTP server so it is excluded) and reports pass or fail for each one.
+
+---
+
+## Your Environment Setup
+
+Before touching any files, confirm your environment is ready.
+
+Run:
+```bash
+minikube status
+```
+
+Expected output:
+```
+minikube
+type: Control Plane
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+```
+
+If minikube is not running:
+```bash
+minikube start --memory=10240 --cpus=4
+```
+
+Run:
+```bash
+kubectl get pods
+```
+
+All pods must show Running. If anything shows CrashLoopBackOff or Error, stop and report it before continuing.
+
+Run:
+```bash
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+```
+
+Expected output:
+```
+blue
+```
+
+If this command errors or returns anything other than "blue", Phase 1 was not completed correctly. Do not proceed — report this.
+
+Run:
+```bash
+kubectl get pods --show-labels | grep "slot=blue"
+```
+
+Every application pod should appear in the output. If any pod is missing, Phase 1 was incomplete.
+
+Once all four checks pass, your starting point is confirmed good.
+
+---
+
+## Step 1 — Add Health Endpoints to Every Service
+
+You will edit 5 Python files. One per service. The consumer is excluded because it has no HTTP server.
+
+The files you will edit are:
+```
+api_gateway/main.py
+auth_service/main.py
+cart_service/main.py
+payment_service/main.py
+inventory_service/main.py
+```
+
+For each file, open it and find where the FastAPI app is defined. It will be a line near the top that looks like:
+
+```python
+app = FastAPI()
+```
+
+Scroll down past all the existing routes. Routes look like `@app.get(...)` or `@app.post(...)` decorators followed by function definitions. Add the health endpoint at the end of the file, after all existing routes but before any `if __name__ == "__main__"` block if one exists.
+
+The exact code to add is identical for every service:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Do not change anything else in the file. Do not rename anything. Do not reformat anything. Only add these 3 lines.
+
+---
+
+### Editing api_gateway/main.py
+
+Open `api_gateway/main.py`. Scroll to the bottom. Add:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Save the file.
+
+Verify: search the file for the word "health". It should appear exactly once (in the route you just added). If it appears more than once, the endpoint was already there — that is fine, do not add it again.
+
+---
+
+### Editing auth_service/main.py
+
+Open `auth_service/main.py`. Scroll to the bottom. Add:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Save the file.
+
+---
+
+### Editing cart_service/main.py
+
+Open `cart_service/main.py`. Scroll to the bottom. Add:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Save the file.
+
+---
+
+### Editing payment_service/main.py
+
+Open `payment_service/main.py`. Scroll to the bottom. Add:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Save the file.
+
+---
+
+### Editing inventory_service/main.py
+
+Open `inventory_service/main.py`. Scroll to the bottom. Add:
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+Save the file.
+
+---
+
+### Quick Verification Before Committing
+
+Run this from the project root to confirm all 5 files have the health endpoint:
+
+```bash
+grep -r "def health" api_gateway/ auth_service/ cart_service/ payment_service/ inventory_service/
+```
+
+Expected output (order may vary):
+```
+api_gateway/main.py:def health():
+auth_service/main.py:def health():
+cart_service/main.py:def health():
+payment_service/main.py:def health():
+inventory_service/main.py:def health():
+```
+
+Exactly 5 lines. If any file is missing, go back and add the endpoint.
+
+---
+
+## Step 2 — Push the Changes and Wait for Pipeline 1
+
+Now you push the changes. This triggers Pipeline 1 (the existing GitHub Actions CI/CD pipeline) which detects that 5 service folders changed, builds new Docker images for all 5, and pushes them to Docker Hub. The new images will contain the health endpoints you just added.
+
+Run:
+```bash
+git add api_gateway/main.py auth_service/main.py cart_service/main.py payment_service/main.py inventory_service/main.py
+git commit -m "add /health endpoint to all services"
+git push origin main
+```
+
+Now go to your GitHub repository in the browser. Click the "Actions" tab. You will see a workflow run called "Build and Push Microservices" has started. Click into it.
+
+You should see:
+```
+detect-changes     ✓ completed
+build-gateway      ✓ running or completed
+build-auth         ✓ running or completed
+build-cart         ✓ running or completed
+build-payment      ✓ running or completed
+build-inventory    ✓ running or completed
+build-consumer     — skipped (consumer code did not change)
+```
+
+Wait for all running jobs to show a green tick. Do not proceed to the next step until Pipeline 1 is fully complete. This typically takes 3 to 5 minutes.
+
+If any build job shows a red X (failed), click into it and read the error log. The most common cause is a Docker Hub authentication problem. Report the full error before doing anything else.
+
+Once Pipeline 1 is fully green, go to Docker Hub and verify the new images exist. You should see recently pushed images (within the last few minutes) for api-gateway, auth-service, cart-service, payment-service, and inventory-service.
+
+---
+
+## Step 3 — Update Kubernetes to Use the New Images
+
+Pipeline 1 pushed new images to Docker Hub but your running Kubernetes cluster is still using the old images without health endpoints. You need to tell Kubernetes to pull and use the new images.
+
+Run:
+```bash
+kubectl rollout restart deployment/api-gateway
+kubectl rollout restart deployment/auth-service
+kubectl rollout restart deployment/cart-service
+kubectl rollout restart deployment/payment-service
+kubectl rollout restart deployment/inventory-service
+```
+
+Each command outputs:
+```
+deployment.apps/api-gateway restarted
+```
+
+Now wait for all pods to finish restarting:
+```bash
+kubectl rollout status deployment/api-gateway
+kubectl rollout status deployment/auth-service
+kubectl rollout status deployment/cart-service
+kubectl rollout status deployment/payment-service
+kubectl rollout status deployment/inventory-service
+```
+
+Each command should eventually output:
+```
+deployment "api-gateway" successfully rolled out
+```
+
+Wait until all 5 show this message. Then run:
+```bash
+kubectl get pods
+```
+
+All pods should show Running with a recent age (seconds or a few minutes old, not hours).
+
+---
+
+## Step 4 — Write the Health Check Script
+
+Create a folder called `scripts` at the project root if it does not already exist:
+
+```bash
+mkdir -p scripts
+```
+
+Create the file `scripts/health-check.sh` with exactly the following content. Do not change any of this — copy it exactly:
+
+```bash
+#!/bin/bash
+# health-check.sh
+# Checks all 5 HTTP services are responding on their /health endpoint
+# Usage: ./scripts/health-check.sh blue
+# Returns exit code 0 if all pass, exit code 1 if any fail
+
+SERVICES=(
+  "auth-service:8003"
+  "cart-service:8004"
+  "payment-service:8005"
+  "inventory-service:8002"
+  "gateway-service:8000"
+)
+
+SLOT=$1
+if [ -z "$SLOT" ]; then
+  echo "ERROR: You must pass a slot argument: blue or green"
+  echo "Usage: ./scripts/health-check.sh blue"
+  exit 1
+fi
+
+echo "======================================="
+echo "Running health checks for slot: $SLOT"
+echo "======================================="
+
+FAILED=0
+
+for SERVICE in "${SERVICES[@]}"; do
+  NAME="${SERVICE%%:*}"
+  PORT="${SERVICE##*:}"
+  LOCAL_PORT="9${PORT: -3}"
+
+  echo ""
+  echo "Checking $NAME (forwarding localhost:$LOCAL_PORT → $NAME:$PORT)..."
+
+  kubectl port-forward "service/$NAME" "$LOCAL_PORT:$PORT" \
+    --pod-running-timeout=30s > /dev/null 2>&1 &
+  PF_PID=$!
+
+  sleep 3
+
+  RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" \
+    --max-time 5 \
+    "http://localhost:$LOCAL_PORT/health" 2>/dev/null || echo "000")
+
+  kill $PF_PID 2>/dev/null
+  wait $PF_PID 2>/dev/null
+
+  if [ "$RESPONSE" = "200" ]; then
+    echo "  ✓ $NAME is healthy (HTTP 200)"
+  else
+    echo "  ✗ $NAME FAILED (HTTP $RESPONSE)"
+    FAILED=1
+  fi
+done
+
+echo ""
+echo "======================================="
+if [ "$FAILED" = "1" ]; then
+  echo "RESULT: Health checks FAILED"
+  echo "======================================="
+  exit 1
+else
+  echo "RESULT: All health checks passed"
+  echo "======================================="
+  exit 0
+fi
+```
+
+Make the script executable:
+```bash
+chmod +x scripts/health-check.sh
+```
+
+---
+
+## Step 5 — Run the Script Manually
+
+Run:
+```bash
+./scripts/health-check.sh blue
+```
+
+Expected output:
+```
+=======================================
+Running health checks for slot: blue
+=======================================
+
+Checking auth-service (forwarding localhost:9003 → auth-service:8003)...
+  ✓ auth-service is healthy (HTTP 200)
+
+Checking cart-service (forwarding localhost:9004 → cart-service:8004)...
+  ✓ cart-service is healthy (HTTP 200)
+
+Checking payment-service (forwarding localhost:9005 → payment-service:8005)...
+  ✓ payment-service is healthy (HTTP 200)
+
+Checking inventory-service (forwarding localhost:9002 → inventory-service:8002)...
+  ✓ inventory-service is healthy (HTTP 200)
+
+Checking gateway-service (forwarding localhost:9000 → gateway-service:8000)...
+  ✓ gateway-service is healthy (HTTP 200)
+
+=======================================
+RESULT: All health checks passed
+=======================================
+```
+
+All 5 services show healthy. Script exits with code 0.
+
+Verify the exit code explicitly:
+```bash
+echo $?
+```
+
+Output must be:
+```
+0
+```
+
+If it outputs `1`, the script detected a failure even if the output looked mostly right. Go back and read which service showed FAILED.
+
+---
+
+## Troubleshooting — What to Do When Things Go Wrong
+
+### Problem: One service shows HTTP 000
+
+HTTP 000 means curl could not connect at all. The port-forward did not establish. Possible causes:
+
+The service pod is not running. Check:
+```bash
+kubectl get pods | grep <service-name>
+```
+If the pod is not Running, check its logs:
+```bash
+kubectl logs deployment/<service-name>
+```
+
+The service name in the script does not match the actual Kubernetes service name. Check:
+```bash
+kubectl get services
+```
+The NAME column must exactly match what is in the script. If your gateway service is named `api-gateway` instead of `gateway-service`, update the script.
+
+The port-forward took longer than 3 seconds to establish. Increase the `sleep 3` line to `sleep 5` and try again.
+
+---
+
+### Problem: One service shows HTTP 404
+
+HTTP 404 means the service responded but could not find the `/health` route. This means the new image with the health endpoint has not been deployed yet, or the image was not rebuilt correctly.
+
+Check which image the pod is running:
+```bash
+kubectl describe pod -l app=<service-name> | grep Image:
+```
+
+The image tag should be a recent commit SHA, not an old one. If it is old, the rollout restart from Step 3 may not have completed. Run the rollout restart again and wait for it to finish.
+
+Also verify the health endpoint is actually in the Python file:
+```bash
+grep "def health" <service-name>/main.py
+```
+
+If the grep returns nothing, you forgot to add the endpoint to that file. Add it, commit, push, wait for Pipeline 1, then restart the deployment again.
+
+---
+
+### Problem: Script says "address already in use"
+
+A previous port-forward process is still running in the background. Kill all port-forward processes:
+```bash
+pkill -f "kubectl port-forward"
+```
+
+Wait 5 seconds then run the script again.
+
+---
+
+### Problem: Script hangs and never completes
+
+The port-forward established but curl is timing out waiting for a response. This usually means the service pod is running but the Python application inside it crashed. Check:
+```bash
+kubectl logs deployment/<service-name> --tail=50
+```
+
+Look for Python tracebacks or error messages. Copy the full error and report it.
+
+---
+
+### Problem: Permission denied when running the script
+
+You forgot to make it executable. Run:
+```bash
+chmod +x scripts/health-check.sh
+```
+
+---
+
+## Step 6 — Commit the Script
+
+Once the script runs successfully and all 5 services show healthy, commit it:
+
+```bash
+git add scripts/health-check.sh
+git commit -m "add health check script for blue-green deployment"
+git push origin main
+```
+
+Pipeline 1 will trigger but all build jobs will be skipped because no service source code changed. That is correct and expected.
+
+---
+
+## Verifying Phase 2 Is Fully Complete
+
+Run through this checklist before reporting Phase 2 as done. Do not mark anything done until you have actually run the command and seen the expected output.
+
+**Check 1 — Health endpoints exist in all 5 services:**
+```bash
+grep -r "def health" api_gateway/ auth_service/ cart_service/ payment_service/ inventory_service/
+```
+Must return exactly 5 lines, one per service.
+
+**Check 2 — New images are running in Kubernetes:**
+```bash
+kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[0].image}{"\n"}{end}'
+```
+The image tags for application pods should be a recent commit SHA matching the commit you pushed in Step 2.
+
+**Check 3 — Health check script is executable:**
+```bash
+ls -la scripts/health-check.sh
+```
+The permissions should start with `-rwxr-xr-x` or similar showing `x` (executable). If it shows `-rw-r--r--` run `chmod +x scripts/health-check.sh`.
+
+**Check 4 — Script passes for blue slot:**
+```bash
+./scripts/health-check.sh blue
+echo "Exit code: $?"
+```
+All 5 services healthy. Exit code 0.
+
+**Check 5 — Full demo still works:**
+```bash
+minikube service gateway-service
+```
+Browser opens. Login works. Cart works. Checkout works. Inventory decrements.
+
+**Check 6 — Script is committed and pushed:**
+```bash
+git log --oneline -3
+```
+Your commit message "add health check script for blue-green deployment" should appear.
+
+All 6 checks must pass. If any fail, fix them before reporting Phase 2 complete.
+
+---
+
+## What Comes Next — Brief Overview of Remaining Phases
+
+You have now completed Phase 2. Here is what the remaining phases do so you understand why Phase 2 mattered and what you were preparing for.
+
+---
+
+**Phase 3 — Pipeline 2 (Deploy Green + Health Check + Notification)**
+
+A new GitHub Actions pipeline file called `deploy-green.yml` will be written. This pipeline triggers automatically every time Pipeline 1 successfully builds and pushes new images. It does the following in sequence: reads the active-slot ConfigMap to find which slot is currently live (blue), determines the inactive slot (green), deploys all 6 services to the green slot as separate pods running alongside the existing blue pods, waits for all green pods to reach Running state, then calls the exact same `health-check.sh` script you wrote in Phase 2 — this time running it inside GitHub Actions against the green slot. If all health checks pass, it sends a Gmail notification saying "green is healthy and ready to switch" and leaves green running warm. If any health check fails, it automatically tears down all green pods and sends a Gmail notification saying "green failed, blue is still live." Traffic never moves in this pipeline. Blue always stays live. This pipeline's only job is to prove green is healthy and have it warm and waiting.
+
+The health check script you wrote in Phase 2 is the exact script that runs inside this pipeline. If it works correctly on your laptop in Phase 2, it will work correctly inside the pipeline in Phase 3. That is exactly why Phase 2 exists.
+
+---
+
+**Phase 4 — Pipeline 3 (Traffic Switch + Automatic Rollback)**
+
+A second new GitHub Actions pipeline called `switch-traffic.yml` will be written. A human triggers this manually from the GitHub Actions UI after receiving the "green is healthy" notification from Phase 3. The pipeline does the following: reads the active-slot ConfigMap to confirm blue is live and green is waiting, verifies that green pods are still running and still healthy by calling health-check.sh again, then patches all 5 Kubernetes Service selectors from `slot: blue` to `slot: green` and updates the active-slot ConfigMap to "green". This selector patch is the actual traffic switch — it takes effect immediately and all new requests go to green pods. The pipeline then waits 30 seconds and runs health-check.sh one more time against the now-live green slot. If those checks pass, the switch is complete, blue pods are kept running idle for instant rollback if needed, and a Gmail success notification is sent. If the post-switch health checks fail, the pipeline automatically patches all service selectors back to `slot: blue`, reverts the ConfigMap to "blue", tears down the broken green pods, and sends a failure notification. The human never has to do anything for rollback — it is entirely automatic. Blue was kept warm specifically for this reason.
+
+The reason these two pipelines are separate rather than one combined pipeline is exactly the same reason Phase 2 is separate from Phase 3 — if something fails, you know immediately which layer caused it. A failure in Pipeline 2 means green could not be deployed or is unhealthy. A failure in Pipeline 3 means the switching mechanism has a problem. You never have to guess which one broke.

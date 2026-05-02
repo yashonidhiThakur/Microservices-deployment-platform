@@ -72,3 +72,7 @@ def get_me(token: str = Header(None), db: sqlite3.Connection = Depends(get_db)):
         "username": user['username'], 
         "wallet_balance": user['wallet_balance']
     }
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

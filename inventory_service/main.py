@@ -25,3 +25,7 @@ def get_inventory_stock():
             "price": row['price']
         } for row in rows
     }
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

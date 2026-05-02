@@ -155,3 +155,96 @@ minikube service gateway-service
 ```
 **Expected Output:**
 The browser will open. You should be able to log in, add an item to the cart, complete a checkout, and see the inventory decrement correctly. This confirms that adding the new routing labels did not break internal networking between microservices.
+
+
+# Verification Commands for Phase 2 (Health Checks)
+
+## 1. Verify Health Endpoints Exist
+**Command:**
+```powershell
+Select-String -Path "api_gateway\main.py", "auth_service\main.py", "cart_service\main.py", "payment_service\main.py", "inventory_service\main.py" -Pattern "def health"
+```
+**Expected Output:**
+```
+api_gateway\main.py:165:def health():
+auth_service\main.py:77:def health():
+cart_service\main.py:104:def health():
+payment_service\main.py:154:def health():
+inventory_service\main.py:30:def health():
+```
+
+## 2. Commit and Push Health Endpoints
+Push these changes to GitHub so the pipeline builds the new Docker images.
+**Command:**
+```powershell
+git add api_gateway/main.py auth_service/main.py cart_service/main.py payment_service/main.py inventory_service/main.py
+git commit -m "add /health endpoint to all services"
+git push origin main
+```
+*Wait for GitHub Actions Pipeline 1 to fully complete before proceeding to the next step.*
+
+## 3. Restart Deployments to Pull New Images
+**Command:**
+```powershell
+kubectl rollout restart deployment/api-gateway
+kubectl rollout restart deployment/auth-service
+kubectl rollout restart deployment/cart-service
+kubectl rollout restart deployment/payment-service
+kubectl rollout restart deployment/inventory-service
+```
+**Expected Output:**
+```
+deployment.apps/api-gateway restarted
+...
+```
+
+## 4. Run the Health Check Script
+**Command:**
+```powershell
+bash scripts/health-check.sh blue
+```
+*(If you do not have bash in PowerShell, you can run this command in Git Bash or WSL)*
+**Expected Output:**
+```
+=======================================
+Running health checks for slot: blue
+=======================================
+
+Checking auth-service (forwarding localhost:9003 → auth-service:8003)...
+  ✓ auth-service is healthy (HTTP 200)
+
+Checking cart-service (forwarding localhost:9004 → cart-service:8004)...
+  ✓ cart-service is healthy (HTTP 200)
+
+Checking payment-service (forwarding localhost:9005 → payment-service:8005)...
+  ✓ payment-service is healthy (HTTP 200)
+
+Checking inventory-service (forwarding localhost:9002 → inventory-service:8002)...
+  ✓ inventory-service is healthy (HTTP 200)
+
+Checking gateway-service (forwarding localhost:9000 → gateway-service:8000)...
+  ✓ gateway-service is healthy (HTTP 200)
+
+=======================================
+RESULT: All health checks passed
+=======================================
+```
+
+## 5. Verify Script Exit Code
+**Command:**
+```powershell
+echo $?
+```
+**Expected Output:**
+```
+True
+```
+*(In PowerShell, $? returns True for success. In bash, echo $? will return 0)*
+
+## 6. Commit the Script
+**Command:**
+```powershell
+git add scripts/health-check.sh
+git commit -m "add health check script for blue-green deployment"
+git push origin main
+```

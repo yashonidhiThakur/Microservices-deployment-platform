@@ -160,3 +160,7 @@ async def get_inventory_old():
             return JSONResponse(status_code=response.status_code, content=response.json())
         except Exception as e:
             return JSONResponse(status_code=500, content={"detail": str(e)})
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

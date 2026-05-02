@@ -149,3 +149,7 @@ async def checkout(req: CheckoutRequest, x_user_id: str = Header(None)):
     finally:
         inv_conn.close()
         auth_conn.close()
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

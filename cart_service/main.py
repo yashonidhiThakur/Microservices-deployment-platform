@@ -99,3 +99,7 @@ async def view_cart(x_user_id: str = Header(None)):
         "items": enriched_cart,
         "total": total_cost
     }
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
