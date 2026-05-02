@@ -248,3 +248,70 @@ git add scripts/health-check.sh
 git commit -m "add health check script for blue-green deployment"
 git push origin main
 ```
+
+
+# Verification Commands for Phase 3 (Automated Pipeline 2)
+
+## 1. Verify Green Deployment Files Exist
+**Command:**
+```powershell
+Get-ChildItem -Path k8s -Filter deployment-green.yml -Recurse | Select-Object FullName
+```
+**Expected Output:**
+You should see 6 files listed, one in each of the service folders (`gateway`, `auth`, `cart`, `payment`, `inventory`, `consumer`).
+
+## 2. Verify No "slot: blue" in Green Files
+**Command:**
+```powershell
+Select-String -Path k8s/*/deployment-green.yml -Pattern "slot: blue"
+```
+**Expected Output:**
+*(No output. If it returns anything, a file still has the wrong label.)*
+
+## 3. Verify Pipeline 2 File Exists
+**Command:**
+```powershell
+Test-Path .github/workflows/deploy-green.yml
+```
+**Expected Output:**
+```
+True
+```
+
+## 4. Trigger Pipeline 2 Manually / Verify GitHub Actions
+Go to your GitHub repository → Actions tab. Make sure your secrets (`KUBECONFIG_B64`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_TO`) are configured, and ngrok is running. Trigger Pipeline 2 and watch it complete with green checkmarks.
+
+## 5. Verify Both Blue and Green Pods are Running
+**Command:**
+```powershell
+kubectl get pods --show-labels | Select-String "slot="
+```
+**Expected Output:**
+You should see pods for both `slot=blue` and `slot=green` running simultaneously for every service.
+
+## 6. Verify Active Slot is Still Blue
+**Command:**
+```powershell
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+```
+**Expected Output:**
+```
+blue
+```
+*(If it shows anything else, traffic switched prematurely!)*
+
+## 7. Verify Success Email Received
+Check the inbox of the email address you set in `MAIL_TO`. You should have received the "✅ Green is healthy — ready to switch" email.
+
+## 8. Verify Demo Still Works on Blue
+**Command:**
+```powershell
+minikube service gateway-service
+```
+**Expected Output:**
+Browser opens. Login, cart, and checkout all work normally. Blue is serving traffic normally; Green is running but invisible to users.
+
+## 9. Verify Auto-Trigger
+Commit and push a harmless code change (like a comment in any service code).
+**Expected Output:**
+After Pipeline 1 (Build and Push Microservices) completes successfully, Pipeline 2 (Deploy Green and Health Check) should automatically start within 30 seconds.

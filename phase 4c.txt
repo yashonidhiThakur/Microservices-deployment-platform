@@ -1,0 +1,488 @@
+Context — What Has Been Built So Far
+The application is a microservices e-commerce system with 6 Python services running on Kubernetes (Minikube on a laptop). The services are api_gateway, auth_service, cart_service, payment_service, inventory_service, and inventory_consumer.
+Phase 1 (Local Dev), Phase 2 (Docker), Phase 3a (CI/CD Pipeline 1) are complete. The application runs on Kubernetes. Every push to main automatically builds and pushes Docker images to Docker Hub.
+Phase 3b Step 1 (Blue-Green Labels) is complete. Every pod and service has a slot: blue label. A ConfigMap called active-slot in the cluster holds the value "blue". This is the mechanism by which traffic switching works.
+Phase 3b Step 2 (Health Check Script) is complete. A script at scripts/health-check.sh exists and has been tested manually. It port-forwards to all 5 HTTP services and confirms each one responds with HTTP 200 on its /health endpoint. It returns exit code 0 if all pass and exit code 1 if any fail.
+
+What Phase 3 Is and Why It Exists
+Phase 3 builds the automated pipeline that deploys a new version of the application to the "green" slot, runs health checks against it, and notifies you by email whether green is healthy or broken. This pipeline runs automatically every time Pipeline 1 (the build pipeline) finishes successfully.
+The key thing to understand: this pipeline never touches live traffic. Blue is always live throughout this entire pipeline. Green runs alongside blue as a completely separate set of pods. The pipeline's only job is to prove green is healthy and have it warm and waiting so that when a human decides to switch, the switch is instant.
+Here is the overall flow of what you are building:
+Developer pushes code to main
+        ↓
+Pipeline 1 runs — builds and pushes new Docker images to Docker Hub
+        ↓
+Pipeline 2 triggers automatically (this is what you are building)
+        ↓
+Deploys all 6 services to the green slot
+        ↓
+Waits for all green pods to be Running
+        ↓
+Runs health-check.sh against green slot
+        ↓
+All pass → Gmail "Green is healthy, ready to switch"
+Any fail → Tears down green pods → Gmail "Green failed, blue still live"
+Traffic never moves. Blue stays live the entire time. A human reads the email and decides later whether to switch.
+
+What Phase 3 Involves
+Phase 3 has four parts:
+Part 1 — Set up Gmail so GitHub Actions can send notification emails.
+Part 2 — Create green deployment YAML files. These are copies of the existing blue deployment files with the slot label changed to green.
+Part 3 — Write the deploy-green.yml GitHub Actions pipeline file.
+Part 4 — Test the whole thing end to end.
+
+Understanding Key Concepts Before You Start
+What is a green deployment?
+Right now your cluster has blue deployments running. A blue deployment is a Kubernetes Deployment object whose pods have the label slot: blue. A green deployment is an identical Deployment object but with slot: green on its pods and a different name (e.g. payment-service-green instead of payment-service).
+The Services (which route traffic) currently select only slot: blue pods. Green pods receive zero traffic even when running. They are invisible to users.
+What is workflow_run?
+GitHub Actions allows one pipeline to automatically trigger when another pipeline finishes. The workflow_run trigger does this. Pipeline 2 will use this to automatically start after Pipeline 1 completes successfully. You do not have to manually trigger anything — pushing code is the only action needed.
+What is concurrency in GitHub Actions?
+If two pushes happen quickly, Pipeline 1 runs twice, which would trigger Pipeline 2 twice simultaneously. Two pipelines both trying to deploy green at the same time would corrupt the green deployment. The concurrency setting prevents this — if a second Pipeline 2 run starts while the first is still running, the first one is cancelled and the second takes over. Only one green deployment happens at a time, always reflecting the latest code.
+What is an environment variable substitution in YAML?
+The green deployment YAML files will use :latest as the image tag. Inside the pipeline, this gets replaced with the actual git commit SHA before applying to Kubernetes. This means green always runs the exact images that were just built, not some older cached version. The sed command handles this substitution.
+
+Your Environment Setup
+Before touching any files, confirm your environment is ready.
+bashminikube status
+Expected:
+minikube
+type: Control Plane
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+bashkubectl get pods
+All pods must show Running. Nothing showing CrashLoopBackOff or Error.
+bashkubectl get configmap active-slot -o jsonpath='{.data.slot}'
+Expected output:
+blue
+bash./scripts/health-check.sh blue
+Expected output:
+RESULT: All health checks passed
+And:
+bashecho $?
+Expected:
+0
+All four checks must pass before you proceed. If any fail, Phase 1 or Phase 2 is not fully complete. Do not continue until they pass.
+
+Part 1 — Gmail Setup
+GitHub Actions runs on GitHub's servers. To send emails from there, you need to give it access to a Gmail account using something called an App Password. An App Password is a special 16-character password that allows applications to send email through your Gmail account without using your real password.
+This takes approximately 15 to 20 minutes. If you hit any errors during Gmail setup, skip the email steps and note it — the pipeline works without email, email is just a notification layer.
+Step 1.1 — Enable 2-Step Verification on Gmail
+Go to myaccount.google.com in your browser. Click "Security" in the left sidebar. Find "2-Step Verification" and click it. Follow the steps to turn it on if it is not already on. You need this enabled before App Passwords will appear.
+If you are using a college or institutional Gmail account (ending in your college domain rather than @gmail.com), App Passwords may be blocked by your institution's admin. In that case, create a free personal Gmail account at gmail.com and use that instead.
+Step 1.2 — Generate an App Password
+Go back to myaccount.google.com → Security. Scroll down and find "App Passwords". If you do not see it, 2-Step Verification is not fully enabled — go back and complete Step 1.1.
+Click "App Passwords". Google may ask for your password again. On the App Passwords page, click "Select app" and choose "Mail". Click "Select device" and choose "Other (Custom name)". Type "GitHub Actions" as the name. Click "Generate".
+Google will show you a 16-character password in a yellow box. It looks like: abcd efgh ijkl mnop. Copy it immediately. You will not be able to see it again after closing this page. Remove the spaces when you use it — the actual password is 16 characters with no spaces.
+Step 1.3 — Add GitHub Secrets
+Go to your GitHub repository in the browser. Click "Settings" at the top. In the left sidebar, click "Secrets and variables" then click "Actions". Click "New repository secret" for each of the following:
+Secret name: MAIL_USERNAME
+Secret value: your full Gmail address (e.g. yourname@gmail.com)
+Secret name: MAIL_PASSWORD
+Secret value: the 16-character App Password you just generated (no spaces)
+Secret name: MAIL_TO
+Secret value: the email address where you want to receive notifications (can be the same Gmail or a different address)
+After adding all three, your secrets page should list: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN (already existed from Phase 3a), MAIL_USERNAME, MAIL_PASSWORD, MAIL_TO.
+
+Part 2 — Create Green Deployment YAML Files
+You will create 6 new YAML files. One for each service. These files go inside the existing service folders in k8s/. They are copies of the existing deployment.yml files with three changes:
+Change 1 — metadata.name gets -green appended. So payment-service becomes payment-service-green.
+Change 2 — Every occurrence of slot: blue becomes slot: green.
+Change 3 — The image tag :latest stays as :latest in the file. The pipeline will substitute it with the real commit SHA at apply time.
+The services (service.yml files) do NOT get green versions. Services are permanent objects. Only their selectors change during a switch. You are not creating new services.
+
+File 1 — k8s/gateway/deployment-green.yml
+Copy k8s/gateway/deployment.yml and save it as k8s/gateway/deployment-green.yml. Then make these changes:
+Find:
+yamlmetadata:
+  name: api-gateway
+Change to:
+yamlmetadata:
+  name: api-gateway-green
+Find every occurrence of slot: blue in the file (there will be two — one in spec.selector.matchLabels and one in spec.template.metadata.labels). Change both to slot: green.
+The selector section should look like:
+yamlspec:
+  selector:
+    matchLabels:
+      app: api-gateway
+      slot: green
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        slot: green
+Do not change the app: label. Do not change the image. Do not change ports. Do not change environment variables. Only the name and slot label change.
+
+File 2 — k8s/auth/deployment-green.yml
+Copy k8s/auth/deployment.yml and save as k8s/auth/deployment-green.yml.
+Change metadata.name from auth-service to auth-service-green.
+Change both occurrences of slot: blue to slot: green.
+Everything else stays identical including the PVC volume mount. The green auth pod mounts the same auth-db-pvc as the blue auth pod. This is intentional — they share the same database file. Do not create a new PVC.
+
+File 3 — k8s/cart/deployment-green.yml
+Copy k8s/cart/deployment.yml and save as k8s/cart/deployment-green.yml.
+Change metadata.name from cart-service to cart-service-green.
+Change both occurrences of slot: blue to slot: green.
+
+File 4 — k8s/payment/deployment-green.yml
+Copy k8s/payment/deployment.yml and save as k8s/payment/deployment-green.yml.
+Change metadata.name from payment-service to payment-service-green.
+Change both occurrences of slot: blue to slot: green.
+Payment mounts two PVCs — auth-db-pvc and inventory-db-pvc. Keep both volume mounts exactly as they are. The green payment pod shares the same databases as the blue payment pod. Do not create new PVCs.
+
+File 5 — k8s/inventory/deployment-green.yml
+Copy k8s/inventory/deployment.yml and save as k8s/inventory/deployment-green.yml.
+Change metadata.name from inventory-service to inventory-service-green.
+Change both occurrences of slot: blue to slot: green.
+
+File 6 — k8s/consumer/deployment-green.yml
+Copy k8s/consumer/deployment.yml and save as k8s/consumer/deployment-green.yml.
+Change metadata.name from inventory-consumer to inventory-consumer-green.
+Change both occurrences of slot: blue to slot: green.
+Consumer has no service.yml. Do not create one.
+
+Verify All Green Deployment Files
+Run from project root:
+bashgrep -r "slot: green" k8s/
+Expected output — exactly 12 lines, 2 per file:
+k8s/gateway/deployment-green.yml:      slot: green
+k8s/gateway/deployment-green.yml:      slot: green
+k8s/auth/deployment-green.yml:         slot: green
+k8s/auth/deployment-green.yml:         slot: green
+k8s/cart/deployment-green.yml:         slot: green
+k8s/cart/deployment-green.yml:         slot: green
+k8s/payment/deployment-green.yml:      slot: green
+k8s/payment/deployment-green.yml:      slot: green
+k8s/inventory/deployment-green.yml:    slot: green
+k8s/inventory/deployment-green.yml:    slot: green
+k8s/consumer/deployment-green.yml:     slot: green
+k8s/consumer/deployment-green.yml:     slot: green
+Also verify the names are correct:
+bashgrep "name:" k8s/gateway/deployment-green.yml
+grep "name:" k8s/payment/deployment-green.yml
+Should show -green suffix on the deployment names.
+Also verify slot: blue does not appear in any green file:
+bashgrep "slot: blue" k8s/gateway/deployment-green.yml
+This should return nothing. If it returns anything, you missed changing a label in that file.
+
+Part 3 — Write the Pipeline File
+Step 3.1 — Understanding the Pipeline Structure Before Writing It
+The pipeline has these jobs in order:
+Job 1: deploy-green — This is the main job. It does everything: reads which slot is active, deploys green, waits for pods, runs health checks, sends email.
+Inside deploy-green, the steps run in sequence:
+Step 1: Checkout code
+Step 2: Install kubectl
+Step 3: Configure kubeconfig (connect to your Minikube cluster)
+Step 4: Read active-slot ConfigMap → determine inactive slot
+Step 5: Apply green deployment YAMLs with correct image tag
+Step 6: Wait for all green pods to be Running
+Step 7: Run health-check.sh against green slot
+Step 8: If health check failed → tear down green pods
+Step 9: Send success email (only runs if all previous steps passed)
+Step 10: Send failure email (only runs if any previous step failed)
+Steps 9 and 10 use if: success() and if: failure() conditions so only one of them runs.
+Step 3.2 — The KUBECONFIG Secret
+GitHub Actions runs on GitHub's servers. Your Minikube cluster runs on your laptop. GitHub Actions needs to reach your cluster to deploy pods and run kubectl commands. This requires two things: exposing your Minikube cluster to the internet via ngrok, and storing the connection config as a GitHub Secret.
+Setting up ngrok:
+Go to ngrok.com and create a free account. Download ngrok for your operating system and install it. Run:
+bashngrok config add-authtoken YOUR_NGROK_TOKEN
+Replace YOUR_NGROK_TOKEN with the token shown in your ngrok dashboard after logging in.
+Minikube's API server runs on port 8443. Expose it:
+bashngrok tcp 8443
+ngrok will show output like:
+Forwarding   tcp://0.tcp.ngrok.io:12345 -> localhost:8443
+Copy the forwarding address — in this example 0.tcp.ngrok.io:12345. You will need this in the next step. Keep this ngrok window open — closing it stops the tunnel.
+Updating kubeconfig to use ngrok:
+bashkubectl config view --raw > /tmp/kubeconfig-ngrok.yml
+Open /tmp/kubeconfig-ngrok.yml in a text editor. Find the line that says:
+yamlserver: https://127.0.0.1:8443
+Change it to:
+yamlserver: https://0.tcp.ngrok.io:12345
+Use your actual ngrok address, not this example.
+Also find the insecure-skip-tls-verify field or add it under the cluster entry:
+yamlinsecure-skip-tls-verify: true
+This is needed because the TLS certificate in Minikube was issued for 127.0.0.1, not the ngrok address. Without this, every kubectl command from GitHub Actions will fail with a certificate error.
+Now base64 encode the file:
+bashbase64 /tmp/kubeconfig-ngrok.yml | tr -d '\n'
+Copy the entire output. It will be a very long string of characters. This is the encoded kubeconfig.
+Go to GitHub repository → Settings → Secrets and variables → Actions → New repository secret:
+Secret name: KUBECONFIG_B64
+Secret value: the base64 string you just copied
+Important: ngrok free tier generates a new address every time you restart it. If ngrok restarts, you must update the KUBECONFIG_B64 secret with the new address. Always check ngrok is running and the tunnel is active before triggering the pipeline.
+Step 3.3 — Create the Pipeline File
+Create the file .github/workflows/deploy-green.yml with exactly this content:
+yamlname: Pipeline 2 — Deploy Green and Health Check
+
+on:
+  workflow_run:
+    workflows: ["Build and Push Microservices"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: green-deployment
+  cancel-in-progress: true
+
+jobs:
+  deploy-green:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'latest'
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Read active slot and determine inactive slot
+        id: slots
+        run: |
+          ACTIVE=$(kubectl get configmap active-slot \
+            -o jsonpath='{.data.slot}')
+          echo "Active slot is: $ACTIVE"
+          if [ "$ACTIVE" = "blue" ]; then
+            INACTIVE="green"
+          else
+            INACTIVE="blue"
+          fi
+          echo "Inactive slot is: $INACTIVE"
+          echo "active=$ACTIVE" >> $GITHUB_OUTPUT
+          echo "inactive=$INACTIVE" >> $GITHUB_OUTPUT
+
+      - name: Deploy inactive slot with new images
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          INACTIVE=${{ steps.slots.outputs.inactive }}
+          echo "Deploying slot: $INACTIVE with image tag: $IMAGE_TAG"
+
+          for SERVICE in gateway auth cart payment inventory consumer; do
+            echo "Applying k8s/$SERVICE/deployment-green.yml..."
+            sed "s/:latest/:$IMAGE_TAG/g" \
+              k8s/$SERVICE/deployment-green.yml | kubectl apply -f -
+          done
+
+      - name: Wait for inactive slot pods to be ready
+        run: |
+          INACTIVE=${{ steps.slots.outputs.inactive }}
+          echo "Waiting for slot=$INACTIVE pods to be ready..."
+          kubectl wait --for=condition=ready pod \
+            -l slot=$INACTIVE \
+            --timeout=180s
+
+      - name: Run health checks against inactive slot
+        id: healthcheck
+        run: |
+          INACTIVE=${{ steps.slots.outputs.inactive }}
+          chmod +x scripts/health-check.sh
+          ./scripts/health-check.sh $INACTIVE
+
+      - name: Tear down inactive slot on health check failure
+        if: failure() && steps.healthcheck.outcome == 'failure'
+        run: |
+          INACTIVE=${{ steps.slots.outputs.inactive }}
+          echo "Health checks failed. Tearing down $INACTIVE slot..."
+          for SERVICE in api-gateway auth-service cart-service \
+                         payment-service inventory-service inventory-consumer; do
+            kubectl delete deployment ${SERVICE}-green \
+              --ignore-not-found=true
+          done
+          echo "Teardown complete. Blue is still live."
+
+      - name: Send success notification
+        if: success()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: GitHub Actions
+          subject: "✅ Green is healthy — ready to switch (SHA: ${{ github.sha }})"
+          body: |
+            Green deployment is healthy and waiting for traffic switch.
+
+            Commit SHA: ${{ github.sha }}
+            Active slot: ${{ steps.slots.outputs.active }} (currently live)
+            Inactive slot: ${{ steps.slots.outputs.inactive }} (ready and waiting)
+
+            To switch traffic, go to GitHub Actions and manually
+            trigger Pipeline 3 — Switch Traffic.
+
+            Do NOT trigger Pipeline 3 if you are not ready to switch.
+            Green will remain warm until Pipeline 3 is triggered or
+            the next push replaces it.
+
+      - name: Send failure notification
+        if: failure()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: GitHub Actions
+          subject: "🚫 Green FAILED — blue still live (SHA: ${{ github.sha }})"
+          body: |
+            Green deployment failed health checks and has been torn down.
+
+            Commit SHA: ${{ github.sha }}
+            Blue is still live and serving traffic normally.
+
+            Check the GitHub Actions logs for this run to see
+            which service failed and why.
+
+Understanding the workflow_run trigger
+The workflows: field under workflow_run must contain the exact name of Pipeline 1. The name is defined at the top of .github/workflows/ci.yml on the name: line. Open that file and copy the name exactly, character for character including capitalisation and spaces. If there is any mismatch, Pipeline 2 will never auto-trigger after Pipeline 1. The workflow_dispatch trigger allows you to run Pipeline 2 manually from the GitHub Actions UI at any time, which is useful for testing.
+
+Understanding the image tag substitution
+The green YAML files contain :latest as the image tag. Inside the pipeline, this step:
+bashsed "s/:latest/:$IMAGE_TAG/g" k8s/$SERVICE/deployment-green.yml | kubectl apply -f -
+Replaces every occurrence of :latest with the actual git commit SHA before sending the YAML to Kubernetes. This means green runs the exact images that Pipeline 1 just built. The files on disk are not modified — the substitution happens in memory and gets piped directly to kubectl.
+
+Part 4 — Test Everything End to End
+Step 4.1 — Verify ngrok is running
+Before triggering any pipeline, confirm ngrok is running and the tunnel is active:
+bashcurl -s http://localhost:4040/api/tunnels | python3 -m json.tool | grep public_url
+This hits the ngrok local API and shows the current tunnel URL. If it returns nothing, ngrok is not running. Start it:
+bashngrok tcp 8443
+If the URL has changed since you set up the KUBECONFIG_B64 secret, you must update the secret with the new kubeconfig before the pipeline will work.
+Step 4.2 — Trigger Pipeline 2 manually first
+Before relying on the automatic trigger, test Pipeline 2 manually to confirm everything works. Go to your GitHub repository → Actions tab. Find "Pipeline 2 — Deploy Green and Health Check" in the left sidebar. Click it. Click "Run workflow" button on the right. Click the green "Run workflow" button in the dropdown.
+Watch the pipeline run. Click into the running job to see the step-by-step progress.
+Expected progression:
+✓ Checkout code
+✓ Install kubectl
+✓ Configure kubeconfig
+✓ Verify cluster connection
+✓ Read active slot and determine inactive slot
+    Output: Active slot is: blue
+    Output: Inactive slot is: green
+✓ Deploy inactive slot with new images
+    Output: Applying k8s/gateway/deployment-green.yml...
+    Output: deployment.apps/api-gateway-green created
+    ... (one line per service)
+✓ Wait for inactive slot pods to be ready
+    Output: pod/api-gateway-green-xxxxx condition met
+    ... (one per pod)
+✓ Run health checks against inactive slot
+    Output: Running health checks for slot: green
+    Output: ✓ auth-service is healthy (HTTP 200)
+    ... (one per service)
+    Output: RESULT: All health checks passed
+✓ Send success notification
+Gmail should receive an email within a few minutes of the pipeline completing.
+Step 4.3 — Verify on Minikube
+After the pipeline completes successfully, verify on the cluster:
+bashkubectl get pods --show-labels
+You should see both blue and green pods running. Blue pods have slot=blue. Green pods have slot=green. Example:
+NAME                                READY   STATUS    LABELS
+api-gateway-xxxxx                   1/1     Running   app=api-gateway,slot=blue
+api-gateway-green-xxxxx             1/1     Running   app=api-gateway,slot=green
+auth-service-xxxxx                  1/1     Running   app=auth-service,slot=blue
+auth-service-green-xxxxx            1/1     Running   app=auth-service,slot=green
+...
+Verify traffic is still going to blue:
+bashkubectl get configmap active-slot -o jsonpath='{.data.slot}'
+Must still show blue. Traffic has not moved.
+Verify the demo still works:
+bashminikube service gateway-service
+Browser opens. Login works. Cart works. Checkout works. Blue is serving traffic normally. Green is running but invisible to users.
+Step 4.4 — Test the automatic trigger
+Make a small harmless code change to confirm Pipeline 2 auto-triggers after Pipeline 1. Add a comment to any service's main.py:
+python# pipeline trigger test
+Commit and push:
+bashgit add .
+git commit -m "test auto pipeline trigger"
+git push origin main
+Go to GitHub Actions. Watch Pipeline 1 run and complete. Within 30 seconds of Pipeline 1 completing, Pipeline 2 should automatically start. Confirm it runs and completes successfully.
+
+Troubleshooting — What To Do When Things Go Wrong
+Problem: "Verify cluster connection" step fails with connection refused
+ngrok tunnel is not running or the URL changed. Check ngrok is running with curl -s http://localhost:4040/api/tunnels. If the URL changed, regenerate and update the KUBECONFIG_B64 secret.
+Problem: "Verify cluster connection" step fails with TLS certificate error
+The insecure-skip-tls-verify: true line is missing from your kubeconfig. Go back to Step 3.2, add it, re-encode, and update the secret.
+Problem: "Wait for inactive slot pods to be ready" times out
+Green pods are not reaching Ready state in 180 seconds. Check why:
+bashkubectl get pods -l slot=green
+kubectl describe pod -l slot=green | tail -30
+Look at the Events section. Common causes: wrong image name (ImagePullBackOff), wrong environment variable (CrashLoopBackOff), PVC not available (Pending).
+Problem: Health checks fail on green
+Green pods are running but not responding to health checks. This usually means the image tag substitution did not work and green is running an old image without health endpoints. Check:
+bashkubectl describe pod -l slot=green | grep Image:
+The image tag should be a recent commit SHA. If it shows :latest, the sed substitution failed. Check the pipeline logs for the "Deploy inactive slot" step.
+Problem: Pipeline 2 does not auto-trigger after Pipeline 1
+The workflows: name in deploy-green.yml does not match the name: field in ci.yml exactly. Open both files and compare character by character. Even a single space difference will break it.
+Problem: Email not received
+Check spam folder first. If not there, go to GitHub Actions → the pipeline run → "Send success notification" step. If it shows a red X, expand it and read the error. Common causes: wrong App Password (re-generate it), Gmail blocked the connection (try a personal Gmail instead of institutional), MAIL_PASSWORD secret has spaces in it (the App Password should have no spaces).
+Problem: "workflow_dispatch" not showing in Actions UI
+The deploy-green.yml file has a syntax error. Go to GitHub repository → Actions → look for a banner saying "workflow file has errors". Click it to see the exact line.
+
+Committing Everything
+Once manual testing and auto-trigger testing both pass successfully:
+bashgit add k8s/gateway/deployment-green.yml
+git add k8s/auth/deployment-green.yml
+git add k8s/cart/deployment-green.yml
+git add k8s/payment/deployment-green.yml
+git add k8s/inventory/deployment-green.yml
+git add k8s/consumer/deployment-green.yml
+git add .github/workflows/deploy-green.yml
+git commit -m "phase 3b: add green deployments and deploy-green pipeline"
+git push origin main
+
+Verifying Phase 3 Is Fully Complete
+Run through this checklist. Do not mark anything done until you have actually seen the expected output.
+Check 1 — Green deployment files exist:
+bashls k8s/*/deployment-green.yml
+Must show 6 files, one per service folder.
+Check 2 — No slot: blue in green files:
+bashgrep "slot: blue" k8s/*/deployment-green.yml
+Must return nothing. Any output means a file still has the wrong label.
+Check 3 — Pipeline 2 file exists:
+bashls .github/workflows/deploy-green.yml
+Check 4 — Pipeline 2 runs successfully in GitHub Actions:
+Go to Actions tab. The most recent Pipeline 2 run shows all green ticks.
+Check 5 — Both blue and green pods running:
+bashkubectl get pods --show-labels | grep "slot="
+Must show both slot=blue and slot=green pods for all services.
+Check 6 — Active slot still blue:
+bashkubectl get configmap active-slot -o jsonpath='{.data.slot}'
+Must show blue. If it shows anything else, something went wrong.
+Check 7 — Success email received:
+Gmail inbox has the "✅ Green is healthy — ready to switch" email.
+Check 8 — Demo still works on blue:
+bashminikube service gateway-service
+Login, cart, and checkout all work normally.
+Check 9 — Auto-trigger works:
+After a push, Pipeline 2 starts automatically within 30 seconds of Pipeline 1 completing.
+All 9 checks must pass before reporting Phase 3 complete.
+
+What Comes Next — Phase 4 Brief Overview
+You have completed Phase 3. Here is what Phase 4 does so you understand the full picture.
+Phase 4 — Pipeline 3 (Traffic Switch + Automatic Rollback)
+Phase 4 writes the final pipeline — the one that actually moves live traffic from blue to green. A human triggers this manually from the GitHub Actions UI after receiving the "green is healthy" email from Phase 3. It is never triggered automatically.
+The pipeline does the following in sequence. First it reads the active-slot ConfigMap to confirm the current state. Then it verifies that green pods are still running and healthy by running health-check.sh one more time — green may have been sitting warm for a while and this confirms it is still good. Then it patches all 5 Kubernetes Service selectors from slot: blue to slot: green. This single patch is the traffic switch — it takes effect immediately and all new requests go to green pods. Then it updates the active-slot ConfigMap to "green". Then it waits 30 seconds and runs health-check.sh one final time against the now-live green. If those checks pass, the switch is declared successful, blue pods are kept running idle for instant rollback, and a success email is sent.
+If the post-switch health checks fail — meaning green went live but something is wrong — the pipeline automatically patches all service selectors back to slot: blue, reverts the ConfigMap to "blue", tears down the broken green pods, and sends a failure email. The human does not have to do anything for this rollback. It is entirely automatic. Blue was kept warm specifically for this scenario.
+After Phase 4 is complete, the full blue-green system is operational. Every code push triggers an automated green deployment and health check. A human reads the email, decides when to switch, triggers Pipeline 3, and the switch happens with automatic safety checks and rollback. The entire system from push to live deployment involves exactly two human actions: writing the code and approving the switch. Everything else is automated.

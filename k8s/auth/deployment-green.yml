@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service-green
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+      slot: green
+  template:
+    metadata:
+      labels:
+        app: auth-service
+        slot: green
+    spec:
+      containers:
+        - name: auth-service-green
+          image: nirshah77/auth-service:latest
+          ports:
+            - containerPort: 8003
+          envFrom:
+            - configMapRef:
+                name: microservices-config
+          volumeMounts:
+            - name: auth-db-storage
+              mountPath: /app/db
+          resources:
+            requests:
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: auth-db-storage
+          persistentVolumeClaim:
+            claimName: auth-db-pvc
