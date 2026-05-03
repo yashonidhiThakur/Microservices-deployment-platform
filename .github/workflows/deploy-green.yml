@@ -14,9 +14,6 @@ concurrency:
 jobs:
   deploy-green:
     runs-on: self-hosted
-    defaults:
-      run:
-        shell: C:\Program Files\Git\bin\bash.exe {0}
     if: >
       github.event_name == 'workflow_dispatch' ||
       github.event.workflow_run.conclusion == 'success'
@@ -65,6 +62,7 @@ jobs:
 
       - name: Run health checks against inactive slot
         id: healthcheck
+        shell: bash
         run: |
           INACTIVE=${{ steps.slots.outputs.inactive }}
           chmod +x scripts/health-check.sh
