@@ -1,0 +1,775 @@
+# Phase 3 Revised Delegation — Complete Intern Manual
+
+---
+
+## What This Document Is
+
+This is a revision to the Phase 3 instructions you received earlier. The overall goal of Phase 3 has not changed — deploy to green, health check it, switch traffic. However the implementation approach has changed completely. Read this entire document before touching anything. It supersedes the previous Phase 3 document.
+
+---
+
+## What Changed and Why
+
+The previous Phase 3 plan used GitHub Actions pipelines to deploy to Kubernetes and switch traffic. This required exposing your Minikube cluster to the internet through a tunnel so GitHub's servers could reach it. Three different tunnel tools were tried — ngrok, cloudflared, and a self-hosted GitHub Actions runner. All three had problems on this specific setup: ngrok required a credit card for TCP tunnels, cloudflared had network protocol issues, and the self-hosted runner had Windows permission conflicts.
+
+The new approach removes all of that complexity. GitHub Actions continues to do what it does well — detect code changes, build Docker images, push to Docker Hub. Everything else — deploying to green, running health checks, switching traffic — is done by two shell scripts that run directly on your laptop where Minikube is already running. No tunnels. No remote access. No Windows permission issues.
+
+This is actually a better demo for the viva. The examiner watches the scripts run live in your terminal and sees the output in real time. It is faster, more visual, and easier to explain than waiting for a remote pipeline to run on GitHub's servers.
+
+---
+
+## Context — What Has Been Built and What State It Is In
+
+**Phase 1 (Local Dev)** — Complete. All 6 services run locally.
+
+**Phase 2 (Docker)** — Complete. docker-compose up works.
+
+**Phase 3a (Pipeline 1 — Build and Push)** — Complete and working. Every push to main triggers GitHub Actions, detects which service changed, builds only that image, pushes to Docker Hub. This pipeline is untouched and stays exactly as it is.
+
+**Phase 3b Step 1 (Blue-Green Labels)** — Complete. Every Kubernetes Deployment and Service has `slot: blue` label. ConfigMap `active-slot` exists in the cluster with value "blue".
+
+**Phase 3b Step 2 (Health Check Script)** — Complete. `scripts/health-check.sh` exists, is executable, and has been tested manually. It checks all 5 HTTP services and returns exit code 0 if all pass.
+
+**Phase 3b Step 3 (Pipeline 2 attempt)** — Abandoned. The `.github/workflows/deploy-green.yml` file has been deleted. Any tunnel-related files (kubeconfig-tunnel.yml etc.) have been deleted. The self-hosted runner has been removed from GitHub. The KUBECONFIG_B64 GitHub secret has been deleted. The slate is clean.
+
+---
+
+## What You Are Building in This Phase
+
+Two shell scripts in the `scripts/` folder:
+
+```
+scripts/deploy-green.sh      ← does what Pipeline 2 was supposed to do
+scripts/switch-traffic.sh    ← does what Pipeline 3 was supposed to do
+```
+
+And six green deployment YAML files in the k8s/ folder:
+
+```
+k8s/gateway/deployment-green.yml
+k8s/auth/deployment-green.yml
+k8s/cart/deployment-green.yml
+k8s/payment/deployment-green.yml
+k8s/inventory/deployment-green.yml
+k8s/consumer/deployment-green.yml
+```
+
+That is the entirety of this phase. No pipeline files. No GitHub secrets. No tunnels.
+
+---
+
+## Understanding the Flow Before You Build Anything
+
+Here is the complete flow from a code change to live deployment:
+
+```
+Developer pushes code to main
+          ↓
+Pipeline 1 runs on GitHub Actions (already working, untouched)
+Detects changed service, builds image, pushes to Docker Hub
+          ↓
+Developer runs on their laptop:
+./scripts/deploy-green.sh
+          ↓
+Script reads active-slot ConfigMap → finds "blue"
+Determines inactive slot → "green"
+Deploys all 6 services to green slot using new images
+Waits for all green pods to reach Running state
+Runs health-check.sh against green slot
+If all pass → prints "green is healthy, run switch script when ready"
+If any fail → tears down green pods, prints "green failed, blue still live"
+          ↓
+Developer reviews, decides to switch, runs:
+./scripts/switch-traffic.sh
+          ↓
+Script verifies green is still healthy
+Patches all 5 Service selectors from slot:blue to slot:green
+Updates active-slot ConfigMap to "green"
+Waits 30 seconds
+Runs post-switch health check
+If pass → prints "switch successful, blue kept warm for rollback"
+If fail → automatically patches all selectors back to blue,
+          reverts ConfigMap, tears down green, prints "rolled back"
+```
+
+---
+
+## Part 1 — Create the Green Deployment YAML Files
+
+You need six new YAML files. These are copies of the existing blue deployment files with specific changes. The Services (service.yml files) do NOT get green versions — only deployments.
+
+### What changes in each green file compared to the blue file
+
+**Change 1** — `metadata.name` gets `-green` appended:
+```yaml
+# blue file has:
+metadata:
+  name: payment-service
+
+# green file must have:
+metadata:
+  name: payment-service-green
+```
+
+**Change 2** — Both occurrences of `slot: blue` become `slot: green`. There are always two — one in `spec.selector.matchLabels` and one in `spec.template.metadata.labels`:
+```yaml
+# blue file has:
+spec:
+  selector:
+    matchLabels:
+      app: payment-service
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        slot: blue
+
+# green file must have:
+spec:
+  selector:
+    matchLabels:
+      app: payment-service
+      slot: green
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        slot: green
+```
+
+**Change 3** — The `app:` label value stays identical to the blue file. Do not change it.
+
+**Everything else stays identical** — image, ports, environment variables, volume mounts, PVC references. Do not touch them.
+
+---
+
+### File 1 — k8s/gateway/deployment-green.yml
+
+Copy `k8s/gateway/deployment.yml` to `k8s/gateway/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `api-gateway` → `api-gateway-green`
+- Both `slot: blue` → `slot: green`
+
+---
+
+### File 2 — k8s/auth/deployment-green.yml
+
+Copy `k8s/auth/deployment.yml` to `k8s/auth/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `auth-service` → `auth-service-green`
+- Both `slot: blue` → `slot: green`
+
+Auth mounts `auth-db-pvc`. Keep that volume mount exactly as is. Green auth pod shares the same database as blue auth pod. Do not create a new PVC.
+
+---
+
+### File 3 — k8s/cart/deployment-green.yml
+
+Copy `k8s/cart/deployment.yml` to `k8s/cart/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `cart-service` → `cart-service-green`
+- Both `slot: blue` → `slot: green`
+
+---
+
+### File 4 — k8s/payment/deployment-green.yml
+
+Copy `k8s/payment/deployment.yml` to `k8s/payment/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `payment-service` → `payment-service-green`
+- Both `slot: blue` → `slot: green`
+
+Payment mounts both `auth-db-pvc` and `inventory-db-pvc`. Keep both volume mounts exactly as is.
+
+---
+
+### File 5 — k8s/inventory/deployment-green.yml
+
+Copy `k8s/inventory/deployment.yml` to `k8s/inventory/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `inventory-service` → `inventory-service-green`
+- Both `slot: blue` → `slot: green`
+
+---
+
+### File 6 — k8s/consumer/deployment-green.yml
+
+Copy `k8s/consumer/deployment.yml` to `k8s/consumer/deployment-green.yml`.
+
+Make these changes:
+- `metadata.name`: `inventory-consumer` → `inventory-consumer-green`
+- Both `slot: blue` → `slot: green`
+
+Consumer has no service.yml. Do not create one.
+
+---
+
+### Verify All Six Files Before Continuing
+
+Run from project root in Git Bash:
+
+```bash
+grep -r "slot: green" k8s/
+```
+
+Must return exactly 12 lines — 2 per file, one per deployment file:
+
+```
+k8s/auth/deployment-green.yml:      slot: green
+k8s/auth/deployment-green.yml:      slot: green
+k8s/cart/deployment-green.yml:      slot: green
+k8s/cart/deployment-green.yml:      slot: green
+k8s/consumer/deployment-green.yml:  slot: green
+k8s/consumer/deployment-green.yml:  slot: green
+k8s/gateway/deployment-green.yml:   slot: green
+k8s/gateway/deployment-green.yml:   slot: green
+k8s/inventory/deployment-green.yml: slot: green
+k8s/inventory/deployment-green.yml: slot: green
+k8s/payment/deployment-green.yml:   slot: green
+k8s/payment/deployment-green.yml:   slot: green
+```
+
+Also verify no green file still has `slot: blue`:
+
+```bash
+grep "slot: blue" k8s/gateway/deployment-green.yml
+grep "slot: blue" k8s/payment/deployment-green.yml
+```
+
+Both must return nothing. If either returns anything, open that file and fix the remaining `slot: blue` occurrence.
+
+---
+
+## Part 2 — Create deploy-green.sh
+
+Create the file `scripts/deploy-green.sh` with exactly this content:
+
+```bash
+#!/bin/bash
+# deploy-green.sh
+# Deploys all 6 services to the inactive slot and runs health checks
+# Run this after Pipeline 1 has pushed new images to Docker Hub
+# Usage: ./scripts/deploy-green.sh
+
+echo "======================================="
+echo " Deploy Green — Blue-Green Deployment  "
+echo "======================================="
+echo ""
+
+# Step 1 — Read current active slot from Kubernetes
+ACTIVE=$(kubectl get configmap active-slot -o jsonpath='{.data.slot}')
+if [ -z "$ACTIVE" ]; then
+  echo "ERROR: Cannot read active-slot ConfigMap."
+  echo "Is Minikube running? Run: minikube status"
+  exit 1
+fi
+
+if [ "$ACTIVE" = "blue" ]; then
+  INACTIVE="green"
+else
+  INACTIVE="blue"
+fi
+
+echo "Current active slot (live traffic): $ACTIVE"
+echo "Deploying to inactive slot: $INACTIVE"
+echo ""
+
+# Step 2 — Get image tag from latest git commit
+IMAGE_TAG=$(git rev-parse HEAD)
+echo "Image tag to deploy: $IMAGE_TAG"
+echo ""
+
+# Step 3 — Tear down any previous inactive slot deployment
+echo "Cleaning up any previous $INACTIVE slot deployments..."
+for SERVICE in api-gateway auth-service cart-service payment-service inventory-service inventory-consumer; do
+  kubectl delete deployment "${SERVICE}-green" --ignore-not-found=true 2>/dev/null
+  kubectl delete deployment "${SERVICE}-blue" --ignore-not-found=true 2>/dev/null
+done
+
+# Give Kubernetes a moment to clean up
+sleep 5
+
+# Step 4 — Deploy all 6 services to inactive slot
+echo "Deploying all services to $INACTIVE slot..."
+echo ""
+
+DEPLOY_FAILED=0
+for SERVICE in gateway auth cart payment inventory consumer; do
+  echo "  Applying k8s/$SERVICE/deployment-green.yml..."
+  if sed "s/:latest/:$IMAGE_TAG/g" k8s/$SERVICE/deployment-green.yml | kubectl apply -f -; then
+    echo "  ✓ $SERVICE-green applied"
+  else
+    echo "  ✗ $SERVICE-green FAILED to apply"
+    DEPLOY_FAILED=1
+  fi
+done
+
+if [ "$DEPLOY_FAILED" = "1" ]; then
+  echo ""
+  echo "ERROR: One or more deployments failed to apply."
+  echo "Check the errors above and fix before retrying."
+  exit 1
+fi
+
+echo ""
+
+# Step 5 — Wait for all green pods to be Running
+echo "Waiting for all $INACTIVE pods to reach Running state (timeout: 3 minutes)..."
+if kubectl wait --for=condition=ready pod \
+  -l slot=$INACTIVE \
+  --timeout=180s; then
+  echo "All $INACTIVE pods are ready."
+else
+  echo ""
+  echo "ERROR: Pods did not become ready in time."
+  echo "Check pod status: kubectl get pods -l slot=$INACTIVE"
+  echo "Check pod logs: kubectl logs -l slot=$INACTIVE"
+  echo "Tearing down $INACTIVE slot..."
+  for SERVICE in api-gateway auth-service cart-service payment-service inventory-service inventory-consumer; do
+    kubectl delete deployment "${SERVICE}-${INACTIVE}" --ignore-not-found=true
+  done
+  exit 1
+fi
+
+echo ""
+
+# Step 6 — Run health checks against inactive slot
+echo "Running health checks against $INACTIVE slot..."
+echo ""
+
+if ./scripts/health-check.sh $INACTIVE; then
+  echo ""
+  echo "======================================="
+  echo " SUCCESS"
+  echo " Slot '$INACTIVE' is healthy and waiting"
+  echo " Live traffic is still on: $ACTIVE"
+  echo ""
+  echo " When you are ready to switch, run:"
+  echo " ./scripts/switch-traffic.sh"
+  echo "======================================="
+else
+  echo ""
+  echo "======================================="
+  echo " HEALTH CHECKS FAILED"
+  echo " Tearing down $INACTIVE slot..."
+  echo "======================================="
+  for SERVICE in api-gateway auth-service cart-service payment-service inventory-service inventory-consumer; do
+    kubectl delete deployment "${SERVICE}-${INACTIVE}" --ignore-not-found=true
+  done
+  echo "$ACTIVE is still live. No user impact."
+  exit 1
+fi
+```
+
+Make it executable:
+
+```bash
+chmod +x scripts/deploy-green.sh
+```
+
+---
+
+## Part 3 — Create switch-traffic.sh
+
+Create the file `scripts/switch-traffic.sh` with exactly this content:
+
+```bash
+#!/bin/bash
+# switch-traffic.sh
+# Switches live traffic from the active slot to the inactive slot
+# Only run this after deploy-green.sh has completed successfully
+# Usage: ./scripts/switch-traffic.sh
+
+echo "======================================="
+echo " Switch Traffic — Blue-Green Deployment"
+echo "======================================="
+echo ""
+
+# Step 1 — Read current slots
+ACTIVE=$(kubectl get configmap active-slot -o jsonpath='{.data.slot}')
+if [ -z "$ACTIVE" ]; then
+  echo "ERROR: Cannot read active-slot ConfigMap."
+  echo "Is Minikube running? Run: minikube status"
+  exit 1
+fi
+
+if [ "$ACTIVE" = "blue" ]; then
+  INACTIVE="green"
+else
+  INACTIVE="blue"
+fi
+
+echo "Currently live: $ACTIVE"
+echo "Switching to: $INACTIVE"
+echo ""
+
+# Step 2 — Verify inactive slot has enough pods running
+echo "Verifying $INACTIVE slot is deployed and running..."
+COUNT=$(kubectl get pods -l slot=$INACTIVE \
+  --field-selector=status.phase=Running \
+  --no-headers 2>/dev/null | wc -l)
+COUNT=$(echo $COUNT | tr -d ' ')
+
+echo "Found $COUNT running pods in $INACTIVE slot."
+
+if [ "$COUNT" -lt 5 ]; then
+  echo ""
+  echo "ERROR: Not enough pods running in $INACTIVE slot (found $COUNT, need at least 5)."
+  echo "Run ./scripts/deploy-green.sh first before switching."
+  exit 1
+fi
+
+echo "Pod count verified."
+echo ""
+
+# Step 3 — Pre-switch health check on inactive slot
+echo "Running pre-switch health checks on $INACTIVE slot..."
+echo ""
+if ! ./scripts/health-check.sh $INACTIVE; then
+  echo ""
+  echo "ERROR: Pre-switch health checks failed on $INACTIVE."
+  echo "Do not switch. Fix the issue and run deploy-green.sh again."
+  exit 1
+fi
+
+echo ""
+echo "Health checks passed. Proceeding with traffic switch..."
+echo ""
+
+# Step 4 — Switch all Service selectors to inactive slot
+SERVICES="gateway-service auth-service cart-service payment-service inventory-service"
+
+echo "Patching service selectors..."
+for SERVICE in $SERVICES; do
+  APP_LABEL="${SERVICE}"
+  echo "  Patching $SERVICE → slot=$INACTIVE..."
+  kubectl patch service $SERVICE \
+    -p "{\"spec\":{\"selector\":{\"app\":\"${APP_LABEL}\",\"slot\":\"${INACTIVE}\"}}}"
+done
+
+echo ""
+
+# Step 5 — Update active-slot ConfigMap
+echo "Updating active-slot ConfigMap to $INACTIVE..."
+kubectl patch configmap active-slot \
+  -p "{\"data\":{\"slot\":\"${INACTIVE}\"}}"
+
+echo ""
+echo "Traffic switched to $INACTIVE. Waiting 30 seconds before post-switch check..."
+sleep 30
+
+# Step 6 — Post-switch health check
+echo ""
+echo "Running post-switch health checks on now-live $INACTIVE slot..."
+echo ""
+
+if ./scripts/health-check.sh $INACTIVE; then
+  echo ""
+  echo "======================================="
+  echo " SWITCH SUCCESSFUL"
+  echo " Live traffic is now on: $INACTIVE"
+  echo " Previous slot ($ACTIVE) kept warm"
+  echo " for instant rollback if needed"
+  echo "======================================="
+else
+  echo ""
+  echo "======================================="
+  echo " POST-SWITCH HEALTH CHECK FAILED"
+  echo " ROLLING BACK TO $ACTIVE..."
+  echo "======================================="
+  echo ""
+
+  # Rollback — switch all selectors back to original active slot
+  for SERVICE in $SERVICES; do
+    echo "  Rolling back $SERVICE → slot=$ACTIVE..."
+    kubectl patch service $SERVICE \
+      -p "{\"spec\":{\"selector\":{\"app\":\"${SERVICE}\",\"slot\":\"${ACTIVE}\"}}}"
+  done
+
+  # Revert ConfigMap
+  kubectl patch configmap active-slot \
+    -p "{\"data\":{\"slot\":\"${ACTIVE}\"}}"
+
+  # Tear down broken inactive slot
+  echo ""
+  echo "Tearing down broken $INACTIVE deployments..."
+  for SERVICE in api-gateway auth-service cart-service \
+                 payment-service inventory-service inventory-consumer; do
+    kubectl delete deployment "${SERVICE}-${INACTIVE}" --ignore-not-found=true
+  done
+
+  echo ""
+  echo "======================================="
+  echo " ROLLBACK COMPLETE"
+  echo " Live traffic restored to: $ACTIVE"
+  echo " Check kubectl logs for the failing service"
+  echo "======================================="
+  exit 1
+fi
+```
+
+Make it executable:
+
+```bash
+chmod +x scripts/switch-traffic.sh
+```
+
+---
+
+## Part 4 — Test Everything Manually
+
+Do not commit anything until all tests pass.
+
+### Test 1 — Verify starting state
+
+```bash
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+```
+
+Must show `blue`.
+
+```bash
+kubectl get pods --show-labels | grep slot
+```
+
+All pods must show `slot=blue`. No `slot=green` pods should exist yet.
+
+```bash
+minikube service gateway-service
+```
+
+Browser opens. Login works. Full demo works on blue.
+
+---
+
+### Test 2 — Run deploy-green.sh
+
+```bash
+./scripts/deploy-green.sh
+```
+
+Watch the output. Expected progression:
+
+```
+=======================================
+ Deploy Green — Blue-Green Deployment
+=======================================
+
+Current active slot (live traffic): blue
+Deploying to inactive slot: green
+
+Image tag to deploy: abc123...
+
+Cleaning up any previous green slot deployments...
+
+Deploying all services to green slot...
+  ✓ gateway-green applied
+  ✓ auth-green applied
+  ✓ cart-green applied
+  ✓ payment-green applied
+  ✓ inventory-green applied
+  ✓ consumer-green applied
+
+Waiting for all green pods to reach Running state (timeout: 3 minutes)...
+All green pods are ready.
+
+Running health checks against green slot...
+
+=======================================
+Running health checks for slot: green
+=======================================
+  ✓ auth-service is healthy (HTTP 200)
+  ✓ cart-service is healthy (HTTP 200)
+  ✓ payment-service is healthy (HTTP 200)
+  ✓ inventory-service is healthy (HTTP 200)
+  ✓ gateway-service is healthy (HTTP 200)
+RESULT: All health checks passed
+
+=======================================
+ SUCCESS
+ Slot 'green' is healthy and waiting
+ Live traffic is still on: blue
+
+ When you are ready to switch, run:
+ ./scripts/switch-traffic.sh
+=======================================
+```
+
+After this completes, verify in a second terminal:
+
+```bash
+kubectl get pods --show-labels | grep slot
+```
+
+Must show BOTH blue and green pods running. Blue pods still serving traffic.
+
+```bash
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+```
+
+Must still show `blue`. Traffic has not moved.
+
+---
+
+### Test 3 — Run switch-traffic.sh
+
+```bash
+./scripts/switch-traffic.sh
+```
+
+Expected progression:
+
+```
+=======================================
+ Switch Traffic — Blue-Green Deployment
+=======================================
+
+Currently live: blue
+Switching to: green
+
+Verifying green slot is deployed and running...
+Found 6 running pods in green slot.
+Pod count verified.
+
+Running pre-switch health checks on green slot...
+RESULT: All health checks passed
+
+Patching service selectors...
+  Patching gateway-service → slot=green...
+  Patching auth-service → slot=green...
+  Patching cart-service → slot=green...
+  Patching payment-service → slot=green...
+  Patching inventory-service → slot=green...
+
+Updating active-slot ConfigMap to green...
+
+Traffic switched to green. Waiting 30 seconds before post-switch check...
+
+Running post-switch health checks on now-live green slot...
+RESULT: All health checks passed
+
+=======================================
+ SWITCH SUCCESSFUL
+ Live traffic is now on: green
+ Previous slot (blue) kept warm
+ for instant rollback if needed
+=======================================
+```
+
+After this completes verify:
+
+```bash
+kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+```
+
+Must show `green`.
+
+```bash
+kubectl describe service payment-service | grep -A3 Selector
+```
+
+Must show `slot=green`.
+
+```bash
+minikube service gateway-service
+```
+
+Browser opens. Full demo still works. Now running on green.
+
+---
+
+### Test 4 — Test the Automatic Rollback
+
+This test proves the rollback works. You will deliberately break a green service health endpoint, run the switch script, and confirm it rolls back automatically.
+
+First switch back to blue so you can test the switch again:
+
+```bash
+# Manually patch back to blue for this test
+kubectl patch service gateway-service -p '{"spec":{"selector":{"app":"gateway-service","slot":"blue"}}}'
+kubectl patch service auth-service -p '{"spec":{"selector":{"app":"auth-service","slot":"blue"}}}'
+kubectl patch service cart-service -p '{"spec":{"selector":{"app":"cart-service","slot":"blue"}}}'
+kubectl patch service payment-service -p '{"spec":{"selector":{"app":"payment-service","slot":"blue"}}}'
+kubectl patch service inventory-service -p '{"spec":{"selector":{"app":"inventory-service","slot":"blue"}}}'
+kubectl patch configmap active-slot -p '{"data":{"slot":"blue"}}'
+```
+
+Now scale down one green service to simulate it being broken:
+
+```bash
+kubectl scale deployment inventory-service-green --replicas=0
+```
+
+Now run the switch script:
+
+```bash
+./scripts/switch-traffic.sh
+```
+
+Expected: the pre-switch health check detects inventory-service-green is down, refuses to switch, exits with error. Blue remains live. Output should say "Pre-switch health checks failed on green."
+
+Restore inventory-service-green after the test:
+
+```bash
+kubectl scale deployment inventory-service-green --replicas=1
+```
+
+---
+
+## Part 5 — Commit Everything
+
+Once all four tests pass:
+
+```bash
+git add k8s/gateway/deployment-green.yml
+git add k8s/auth/deployment-green.yml
+git add k8s/cart/deployment-green.yml
+git add k8s/payment/deployment-green.yml
+git add k8s/inventory/deployment-green.yml
+git add k8s/consumer/deployment-green.yml
+git add scripts/deploy-green.sh
+git add scripts/switch-traffic.sh
+git commit -m "phase 3b: add green deployments and local blue-green scripts"
+git push origin main
+```
+
+---
+
+## Handoff Checklist
+
+Do not report Phase 3 complete until every item is checked.
+
+```
+□  All 6 deployment-green.yml files exist in k8s/ subfolders
+□  grep -r "slot: green" k8s/ returns exactly 12 lines
+□  grep "slot: blue" k8s/gateway/deployment-green.yml returns nothing
+□  scripts/deploy-green.sh exists and is executable (ls -la scripts/)
+□  scripts/switch-traffic.sh exists and is executable
+□  deploy-green.sh runs successfully — all 6 green pods reach Running
+□  kubectl get pods shows both blue and green pods after deploy-green.sh
+□  active-slot ConfigMap still shows blue after deploy-green.sh
+□  switch-traffic.sh runs successfully — output says SWITCH SUCCESSFUL
+□  active-slot ConfigMap shows green after switch-traffic.sh
+□  kubectl describe service payment-service shows slot=green in selector
+□  minikube service gateway-service — demo works after switch
+□  Rollback test passes — broken green service prevents switch
+□  Everything committed and pushed to main
+```
+
+All 14 boxes must be checked before reporting done.
+
+---
+
+## What Comes Next — Phase 4 Brief
+
+Phase 4 is the final phase — buffer, polish, and viva preparation.
+
+The blue-green system is now complete. Phase 4 involves running the full end-to-end demo from start to finish multiple times to make sure nothing breaks under repeated use. This includes pushing a real code change, waiting for Pipeline 1 to build the image, running deploy-green.sh, confirming health checks pass, running switch-traffic.sh, confirming the switch, and verifying the demo works on the new slot.
+
+Phase 4 also involves preparing answers to likely viva questions. The examiners will ask why blue-green was chosen, what the rollback mechanism is, what happens if a health check fails before versus after the switch, why the scripts are local instead of in GitHub Actions, and what the tradeoffs of SQLite shared via PVC are compared to a proper database server. Every one of these has a strong answer based on decisions made deliberately throughout this project. Phase 4 is about making sure both team members can explain every decision confidently.

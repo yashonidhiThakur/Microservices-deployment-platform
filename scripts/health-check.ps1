@@ -8,6 +8,23 @@ if (-not $Slot) {
     exit 1
 }
 
+if ($Slot -ne "blue" -and $Slot -ne "green") {
+    Write-Host "ERROR: Slot must be blue or green (got: $Slot)"
+    exit 1
+}
+
+function Get-DeploymentRef {
+    param([string]$ServiceName, [string]$SlotName)
+    $base = switch ($ServiceName) {
+        "gateway-service" { "api-gateway" }
+        default { $ServiceName }
+    }
+    if ($SlotName -eq "green") {
+        return "deployment/$base-green"
+    }
+    return "deployment/$base"
+}
+
 $services = @(
     "auth-service:8003",
     "cart-service:8004",
@@ -26,13 +43,16 @@ foreach ($service in $services) {
     $parts = $service -split ":"
     $name = $parts[0]
     $port = $parts[1]
-    
+
     $portSuffix = $port.Substring($port.Length - 3)
     $localPort = "9$portSuffix"
+    $target = Get-DeploymentRef -ServiceName $name -SlotName $Slot
 
-    Write-Host "`nChecking $name (forwarding localhost:$localPort -> $name`:$port)..."
+    Write-Host "`nChecking $name (forwarding localhost:$localPort -> ${target}:$port)..."
 
-    $process = Start-Process -FilePath "kubectl" -ArgumentList "port-forward service/$name $($localPort):$($port) --pod-running-timeout=30s" -PassThru -WindowStyle Hidden
+    $process = Start-Process -FilePath "kubectl" -ArgumentList @(
+        "port-forward", $target, "${localPort}:${port}", "--pod-running-timeout=30s"
+    ) -PassThru -WindowStyle Hidden
 
     Start-Sleep -Seconds 3
 

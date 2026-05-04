@@ -1,6 +1,8 @@
 #!/bin/bash
 # health-check.sh
-# Checks all 5 HTTP services are responding on their /health endpoint
+# Checks all 5 HTTP services on /health for the given slot (blue or green).
+# Port-forwards to each *Deployment* so checks hit the correct slot even when
+# Services still route traffic to the other slot.
 # Usage: ./scripts/health-check.sh blue
 # Returns exit code 0 if all pass, exit code 1 if any fail
 
@@ -19,6 +21,27 @@ if [ -z "$SLOT" ]; then
   exit 1
 fi
 
+if [ "$SLOT" != "blue" ] && [ "$SLOT" != "green" ]; then
+  echo "ERROR: Slot must be blue or green (got: $SLOT)"
+  exit 1
+fi
+
+# Service name (as in port list) -> Deployment name for blue / green
+deployment_ref() {
+  local name=$1
+  local slot=$2
+  local base
+  case "$name" in
+    gateway-service) base="api-gateway" ;;
+    *) base="$name" ;;
+  esac
+  if [ "$slot" = "green" ]; then
+    echo "deployment/${base}-green"
+  else
+    echo "deployment/${base}"
+  fi
+}
+
 echo "======================================="
 echo "Running health checks for slot: $SLOT"
 echo "======================================="
@@ -29,11 +52,12 @@ for SERVICE in "${SERVICES[@]}"; do
   NAME="${SERVICE%%:*}"
   PORT="${SERVICE##*:}"
   LOCAL_PORT="9${PORT: -3}"
+  TARGET=$(deployment_ref "$NAME" "$SLOT")
 
   echo ""
-  echo "Checking $NAME (forwarding localhost:$LOCAL_PORT → $NAME:$PORT)..."
+  echo "Checking $NAME (forwarding localhost:$LOCAL_PORT → $TARGET:$PORT)..."
 
-  kubectl port-forward "service/$NAME" "$LOCAL_PORT:$PORT" \
+  kubectl port-forward "$TARGET" "$LOCAL_PORT:$PORT" \
     --pod-running-timeout=30s > /dev/null 2>&1 &
   PF_PID=$!
 
