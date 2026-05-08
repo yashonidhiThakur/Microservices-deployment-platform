@@ -201,9 +201,9 @@ deployment.apps/api-gateway restarted
 ## 4. Run the Health Check Script
 **Command:**
 ```powershell
-bash scripts/health-check.sh blue
+.\scripts\health-check.ps1 blue
 ```
-*(If you do not have bash in PowerShell, you can run this command in Git Bash or WSL)*
+*(This runs fully in PowerShell; no bash/WSL required.)*
 **Expected Output:**
 *(Lines show `deployment/...` targets so the chosen slot is checked even when Services route elsewhere.)*
 ```
@@ -257,6 +257,12 @@ Phase 3 no longer uses a second GitHub Actions pipeline, tunnels (ngrok/cloudfla
 
 **How standby deploy picks the slot:** `kubectl get configmap active-slot` is the source of truth for which slot is **live**. `./scripts/deploy-standby.sh` deploys only to the **inactive** slot — it applies `k8s/*/deployment-green.yml` when the inactive slot is green, and `k8s/*/deployment.yml` when the inactive slot is blue — so you can alternate releases after each successful switch. `./scripts/switch-traffic.sh` updates Service selectors and the same ConfigMap when you cut traffic over.
 
+### PowerShell-only option (no installs)
+If you do not want to install Git Bash/WSL, you can run the exact same flow in PowerShell:
+- **Deploy standby:** `.\scripts\deploy-standby.ps1`
+- **Switch traffic:** `.\scripts\switch-traffic.ps1`
+- **Health checks:** `.\scripts\health-check.ps1 <blue|green>`
+
 ## 1. Verify Green Deployment Files Exist
 **Command:**
 ```powershell
@@ -285,7 +291,7 @@ Exactly 12 lines across the six `deployment-green.yml` files (selector + pod tem
 ## 4. Verify Local Scripts Exist
 **Command:**
 ```powershell
-Test-Path scripts/deploy-standby.sh, scripts/switch-traffic.sh
+Test-Path scripts/deploy-standby.sh, scripts/switch-traffic.sh, scripts/deploy-standby.ps1, scripts/switch-traffic.ps1
 ```
 **Expected Output:**
 Both paths should resolve to `True`. On Linux/macOS or Git Bash, `ls -la scripts/deploy-standby.sh scripts/switch-traffic.sh` should show execute permission after `chmod +x scripts/deploy-standby.sh scripts/switch-traffic.sh`.
@@ -341,6 +347,20 @@ syntax OK
 ```
 *(If `bash` is not on your PATH in PowerShell, run this block from Git Bash or WSL.)*
 
+### 5.4b — PowerShell scripts parse check (no bash needed)
+**Command:**
+```powershell
+$ErrorActionPreference = "Stop"
+$null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/deploy-standby.ps1), [ref]$null, [ref]$null)
+$null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/switch-traffic.ps1), [ref]$null, [ref]$null)
+$null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/health-check.ps1), [ref]$null, [ref]$null)
+"parse OK"
+```
+**Expected Output:**
+```
+parse OK
+```
+
 ### 5.5 — Cluster: inactive slot matches ConfigMap (after a successful `./scripts/deploy-standby.sh`)
 **Command:**
 ```powershell
@@ -354,16 +374,16 @@ kubectl get deploy -l "slot=$inactive" --no-headers 2>$null | Measure-Object -Li
 - After standby deploy succeeded, **Lines** from `Measure-Object` should be **6** (six microservice deployments on the standby slot). If you have not run deploy yet, the count may be `0` — that is expected until you run `./scripts/deploy-standby.sh`.
 
 ### 5.6 — Health check on standby while Services still point at live slot (optional)
-With Minikube running, **after** standby pods exist for the inactive slot but **before** `./scripts/switch-traffic.sh`, run from **Git Bash** or **WSL**:
+With Minikube running, **after** standby pods exist for the inactive slot but **before** switching traffic:
 **Command:**
-```bash
-ACTIVE=$(kubectl get configmap active-slot -o jsonpath='{.data.slot}')
-if [ "$ACTIVE" = "blue" ]; then INACTIVE=green; else INACTIVE=blue; fi
-echo "active-slot=$ACTIVE health-check slot=$INACTIVE"
-bash scripts/health-check.sh "$INACTIVE"
+```powershell
+$active = kubectl get configmap active-slot -o jsonpath='{.data.slot}'
+if ($active -eq "blue") { $inactive = "green" } elseif ($active -eq "green") { $inactive = "blue" } else { throw "active-slot invalid: $active" }
+Write-Host "active-slot=$active health-check slot=$inactive"
+.\scripts\health-check.ps1 $inactive
 ```
 **Expected Output:**
-`RESULT: All health checks passed` when standby deployments for `$INACTIVE` are healthy. This confirms `health-check.sh` exercises the **Deployment** for that slot (via `kubectl port-forward deployment/...`), not only the pods behind the Service selector (which still points at `$ACTIVE` until you run `./scripts/switch-traffic.sh`).
+`RESULT: All health checks passed` when standby deployments for `$inactive` are healthy. This confirms `health-check.ps1` exercises the **Deployment** for that slot (via `kubectl port-forward deployment/...`), not only the pods behind the Service selector (which still points at `$active` until you run the switch script).
 
 ## 6. Prerequisites Before deploy-standby.sh
 - Minikube is running (`minikube status` shows Running).
@@ -371,9 +391,13 @@ bash scripts/health-check.sh "$INACTIVE"
 - The six microservice manifests exist for both slots: `k8s/*/deployment.yml` (blue) and `k8s/*/deployment-green.yml` (green).
 - Pipeline 1 has finished for the commit you want to deploy, so images tagged with `git rev-parse HEAD` exist on Docker Hub.
 
-## 7. Run deploy-standby.sh
-From project root in **Git Bash** or **WSL** (same as `health-check.sh`):
-**Command:**
+## 7. Run deploy-standby (standby deploy)
+**PowerShell (no installs):**
+```powershell
+.\scripts\deploy-standby.ps1
+```
+
+**Git Bash / WSL:**
 ```bash
 ./scripts/deploy-standby.sh
 ```
@@ -399,8 +423,13 @@ kubectl get configmap active-slot -o jsonpath='{.data.slot}'
 **Expected Output:**
 The same value as **before** you ran `./scripts/deploy-standby.sh` (e.g. `blue` on a first release cycle, or `green` if you had already switched earlier). Deploy does not move traffic.
 
-## 10. Run switch-traffic.sh
-**Command:**
+## 10. Run switch-traffic (cutover)
+**PowerShell (no installs):**
+```powershell
+.\scripts\switch-traffic.ps1
+```
+
+**Git Bash / WSL:**
 ```bash
 ./scripts/switch-traffic.sh
 ```
@@ -427,7 +456,7 @@ minikube service gateway-service
 Browser opens; login, cart, and checkout work with traffic on the live slot.
 
 ## 12. Rollback / Refusal Test (Optional)
-To prove the switch script refuses a broken standby: scale **the inactive slot’s** `inventory-service` deployment to zero replicas, run `./scripts/switch-traffic.sh`, and confirm it exits after pre-switch health checks **without** changing the ConfigMap. Examples:
+To prove the switch script refuses a broken standby: scale **the inactive slot’s** `inventory-service` deployment to zero replicas, run the switch script, and confirm it exits after pre-switch health checks **without** changing the ConfigMap. Examples:
 - While live traffic is **blue** (standby is green): `kubectl scale deployment inventory-service-green --replicas=0` then restore with `kubectl scale deployment inventory-service-green --replicas=1`.
 - While live traffic is **green** (standby is blue): `kubectl scale deployment inventory-service --replicas=0` then restore with `kubectl scale deployment inventory-service --replicas=1`.
 
