@@ -5,7 +5,6 @@ metadata:
 spec:
   selector:
     app: inventory-service
-    slot: blue
   type: ClusterIP
   ports:
     - port: 8002

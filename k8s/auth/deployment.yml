@@ -7,12 +7,10 @@ spec:
   selector:
     matchLabels:
       app: auth-service
-      slot: blue
   template:
     metadata:
       labels:
         app: auth-service
-        slot: blue
     spec:
       containers:
         - name: auth-service

@@ -7,12 +7,10 @@ spec:
   selector:
     matchLabels:
       app: api-gateway
-      slot: blue
   template:
     metadata:
       labels:
         app: api-gateway
-        slot: blue
     spec:
       containers:
         - name: api-gateway

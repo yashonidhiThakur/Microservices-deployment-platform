@@ -7,12 +7,10 @@ spec:
   selector:
     matchLabels:
       app: inventory-service
-      slot: blue
   template:
     metadata:
       labels:
         app: inventory-service
-        slot: blue
     spec:
       initContainers:
         - name: init-inventory-data

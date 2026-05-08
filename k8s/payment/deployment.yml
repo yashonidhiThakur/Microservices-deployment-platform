@@ -7,12 +7,10 @@ spec:
   selector:
     matchLabels:
       app: payment-service
-      slot: blue
   template:
     metadata:
       labels:
         app: payment-service
-        slot: blue
     spec:
       containers:
         - name: payment-service

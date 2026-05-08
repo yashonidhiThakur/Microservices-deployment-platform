@@ -5,7 +5,6 @@ metadata:
 spec:
   selector:
     app: payment-service
-    slot: blue
   type: ClusterIP
   ports:
     - port: 8005
