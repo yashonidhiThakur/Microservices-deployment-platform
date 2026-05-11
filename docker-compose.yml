@@ -22,31 +22,18 @@ services:
       context: .
       dockerfile: api_gateway/Dockerfile
     ports:
-      - "8000:8000"
+      - "5001:8000"
     environment:
-      - ORDER_SERVICE_URL=http://order-service:8001
       - INVENTORY_URL=http://inventory-service:8002
       - AUTH_URL=http://auth-service:8003
       - CART_URL=http://cart-service:8004
       - PAYMENT_URL=http://payment-service:8005
     depends_on:
-      - order-service
       - inventory-service
       - auth-service
       - cart-service
       - payment-service
 
-  order-service:
-    build:
-      context: .
-      dockerfile: order_service/Dockerfile
-    ports:
-      - "8001:8001"
-    environment:
-      - RABBITMQ_HOST=rabbitmq
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
 
   inventory-service:
     build:

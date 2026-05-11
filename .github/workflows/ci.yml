@@ -180,3 +180,22 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/inventory-consumer:latest
             ${{ secrets.DOCKERHUB_USERNAME }}/inventory-consumer:${{ github.sha }}
+
+
+  # ─────────────────────────────────────────────
+  # JOB 8: Run Ansible Configuration
+  # This shows the interviewers how Ansible integrates
+  # natively into a GitHub Actions pipeline.
+  # ─────────────────────────────────────────────
+  ansible-configuration:
+    needs: [build-gateway, build-auth, build-cart, build-payment, build-inventory, build-consumer]
+    if: always() # Run even if some builds were skipped due to no changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Install Ansible
+        run: sudo apt-get update && sudo apt-get install -y ansible
+
+      - name: Run Ansible Setup Playbook
+        run: ansible-playbook ansible/setup.yml
