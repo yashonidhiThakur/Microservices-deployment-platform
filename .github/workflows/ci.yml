@@ -183,19 +183,23 @@ jobs:
 
 
   # ─────────────────────────────────────────────
-  # JOB 8: Run Ansible Configuration
-  # This shows the interviewers how Ansible integrates
-  # natively into a GitHub Actions pipeline.
+  # JOB 8: Deploy to Kubernetes via Ansible
+  # Demonstrates executing K8s deployments through an Ansible Playbook
+  # using Ansible Roles and Ansible Vault for secrets.
   # ─────────────────────────────────────────────
-  ansible-configuration:
+  ansible-deploy:
     needs: [build-gateway, build-auth, build-cart, build-payment, build-inventory, build-consumer]
-    if: always() # Run even if some builds were skipped due to no changes
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v3
 
-      - name: Install Ansible
-        run: sudo apt-get update && sudo apt-get install -y ansible
+      - name: Install Ansible and kubectl
+        run: |
+          sudo apt-get update && sudo apt-get install -y ansible
+          # Ensure kubectl is installed on the runner (usually it is, but just in case)
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
 
-      - name: Run Ansible Setup Playbook
-        run: ansible-playbook ansible/setup.yml
+      - name: Deploy Kubernetes Manifests via Ansible
+        run: ansible-playbook ansible/deploy_k8s.yml --vault-password-file ansible/vault_pass.txt
