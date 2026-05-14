@@ -2,7 +2,7 @@
 
 This project is a scalable, containerized e-commerce backend built with Python (FastAPI), RabbitMQ, Redis, and SQLite, fully orchestrated using Kubernetes.
 
-## 🚀 How to Start the Project
+## How to Start the Project
 
 To start the entire microservices architecture locally using Minikube:
 
